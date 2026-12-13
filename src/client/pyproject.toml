@@ -1,7 +1,7 @@
 [project]
 name = "atlas-client"
 version = "0.1.0"
-description = "Atlas TTS dependencies"
+description = "Dependencies for render_tool_cues.py (per-tool spoken cues)"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

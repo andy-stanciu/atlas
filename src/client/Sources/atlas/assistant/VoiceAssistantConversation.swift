@@ -163,25 +163,10 @@ extension VoiceAssistant {
         cancelRecognizerSession()
     }
 
-    private static var wakeNames: Set<String> { ["atlas", "alice"] }
-
     func isWakeGreeting(_ transcript: String) -> Bool {
         normalizedText(transcript)
             .split(separator: " ")
-            .contains { Self.wakeNames.contains(String($0)) }
-    }
-
-    func textAfterWakeGreeting(_ transcript: String) -> String {
-        let words = normalizedText(transcript)
-            .split(separator: " ")
-            .map(String.init)
-        guard let index = words.firstIndex(where: { Self.wakeNames.contains($0) }) else {
-            return transcript
-        }
-        if index + 1 < words.count {
-            return words[index...].joined(separator: " ")
-        }
-        return words[...index].joined(separator: " ")
+            .contains { Config.wakeWords.contains(String($0)) }
     }
 
     func normalizedText(_ text: String) -> String {

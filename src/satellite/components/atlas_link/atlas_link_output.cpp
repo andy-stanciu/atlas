@@ -9,8 +9,8 @@ namespace esphome
   namespace atlas_link
   {
 
-    // Asymmetric ramp: falling fast (barge-in wins in ~80 ms), rising slow
-    // (~2.9 s full range) so restores and fade-ins are gentle. The low-pass
+    // Asymmetric ramp (see DUCK_STEP_DOWN/UP): falling fast so barge-in wins,
+    // rising slow so restores and fade-ins are gentle. The low-pass
     // cutoff moves the same fraction of its remaining (log) distance as the
     // gain does, so both ramps start and finish together.
     void AtlasLink::duck_step_()

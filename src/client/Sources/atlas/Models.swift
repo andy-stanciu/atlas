@@ -135,9 +135,6 @@ enum AssistantState: Equatable {
     case speaking
 }
 
-enum AtlasError: LocalizedError {
-}
-
 enum SpeakerIdentificationStatus: String, Codable, Sendable {
     case known
     case uncertain

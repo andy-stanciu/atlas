@@ -109,11 +109,7 @@ final class LLMClient: @unchecked Sendable {
         prefixTracked: Bool = true,
         onDelta: (String) -> Void
     ) async throws -> Message {
-        var request = try makeRequest(
-            messages: messages,
-            tools: tools,
-            temperature: temperature
-        )
+        var request = makeRequest()
         request.httpBody = try makeCanonicalJSONEncoder().encode(
             WireRequest(
                 model: Config.llmModel,
@@ -321,11 +317,7 @@ final class LLMClient: @unchecked Sendable {
         ] + messages.dropFirst(systemPrefixCount)
     }
 
-    private func makeRequest(
-        messages: [Message],
-        tools: [ToolDefinition],
-        temperature: Double
-    ) throws -> URLRequest {
+    private func makeRequest() -> URLRequest {
         var request = URLRequest(
             url: Config.llmURL.appendingPathComponent("chat/completions")
         )

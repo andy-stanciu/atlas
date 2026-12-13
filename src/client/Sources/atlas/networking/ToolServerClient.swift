@@ -1,9 +1,9 @@
 import Foundation
 
+/// HTTP client for the local tool server. Tool definitions are cached per
+/// conversation by VoiceAssistant, not here, so edits to tools.json are picked
+/// up at the next conversation.
 final class ToolServerClient: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cachedTools: [ToolDefinition]?
-
     func nextSpeech() async throws -> PendingSpeech? {
         let url = Config.toolServerURL
             .appendingPathComponent("speech")
@@ -98,10 +98,6 @@ final class ToolServerClient: @unchecked Sendable {
     }
 
     func availableTools() async throws -> [ToolDefinition] {
-        if let tools = lock.withLock({ cachedTools }) {
-            return tools
-        }
-
         let url = Config.toolServerURL
             .appendingPathComponent("tools")
 
@@ -125,15 +121,9 @@ final class ToolServerClient: @unchecked Sendable {
             )
         }
 
-        let tools = try JSONDecoder()
+        return try JSONDecoder()
             .decode(ToolListResponse.self, from: data)
             .tools
-
-        lock.withLock {
-            cachedTools = tools
-        }
-
-        return tools
     }
 
     func runTool(_ call: ToolCall) async throws -> String {

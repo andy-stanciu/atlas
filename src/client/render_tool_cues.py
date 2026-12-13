@@ -16,7 +16,7 @@ import numpy as np
 import soundfile as sf
 from kokoro import KPipeline
 
-# Match the voice/speed used by kokoro_worker.py so cues sound like Atlas.
+# Match the voice/speed used by tts-server/tts_server.py so cues sound like Atlas.
 VOICE = "af_heart"
 SPEED = 1.0
 SAMPLE_RATE = 24_000

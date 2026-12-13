@@ -44,7 +44,17 @@ private final class RegressionOutput {
 enum RegressionTests {
     static func run() async -> Int32 {
         let out = RegressionOutput()
-        let toolServer = RegressionToolServer(tools: RegressionTools.all)
+        let tools: [ToolDefinition]
+        do {
+            tools = try RegressionTools.load()
+        } catch {
+            out.line(
+                "Could not load \(RegressionTools.toolsJSONURL.path): "
+                    + error.localizedDescription
+            )
+            return 1
+        }
+        let toolServer = RegressionToolServer(tools: tools)
         let engine = ConversationEngine(llm: LLMClient(), toolServer: toolServer)
         let cases = RegressionCase.all
         var passedNames: [String] = []

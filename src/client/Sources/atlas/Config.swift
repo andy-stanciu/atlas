@@ -29,7 +29,6 @@ struct Config {
     // LLM / tool loop
     static let llmModel = "qwen3.8:27b"
     static let llmDefaultTemperature = 0.2
-    static let llmConversationalTemperature = 0.9
     static let llmMaxTokens = 400
     static let maxToolLoopSteps = 16
     static let lowLatencyMode = true
@@ -47,8 +46,8 @@ struct Config {
     static let musicFIFOPath = "/tmp/atlas-music.fifo"
     static let musicSourceSampleRate: Double = 44_100
     static let musicDownlinkSampleRate: Double = 48_000
-    static let musicMaxVolume: Float = 0.6
-    static let musicDuckGain: Float = 0.15
+    static let musicMaxVolume: Float = 0.5
+    static let musicDuckGain: Float = 0.1
     static let musicDuckLowPassHz: Double = 1_500
     static let musicOpenLowPassHz: Double = musicDownlinkSampleRate / 2
 
@@ -70,7 +69,10 @@ struct Config {
     static let interruptGracePeriodSeconds: CFTimeInterval = 1.0
     static let conversationRetrySeconds: TimeInterval = 0.25
 
-    // Wake word
+    // Wake word. The satellite detects "hey atlas" on-device; these names are
+    // matched in transcripts (normalized, lowercase) to recognize a wake
+    // greeting and an addressed closing phrase ("thanks atlas"). "alice" is a
+    // common STT mishearing of "atlas".
     static let wakeGreeting = "Hey Atlas"
     static let wakeWords: Set<String> = ["atlas", "alice"]
 
@@ -95,11 +97,8 @@ struct Config {
         "Just a moment, please.",
         "Give me a second.",
     ]
-    static let sfxVolume: Float = 0.5
-    static let speakingVolume: Float = 0.6
-    static let toolCueFrequency1: Double = 880
-    static let toolCueFrequency2: Double = 1_320
-    static let toolCueDuration: TimeInterval = 0.14
+    static let sfxVolume: Float = 0.3
+    static let speakingVolume: Float = 0.4
 
     // Persistent logging
     static let persistentLogMode = true

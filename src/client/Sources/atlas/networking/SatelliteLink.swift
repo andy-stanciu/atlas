@@ -53,8 +53,9 @@ enum SatelliteLinkError: Error, CustomStringConvertible {
 }
 
 final class SatelliteLink: @unchecked Sendable {
+    // Wire protocol; mirrored by FrameType/ControlCmd/EventCode in
+    // src/satellite/components/atlas_link/atlas_link.h.
     private enum FrameType: UInt8 {
-        case mic = 0x01
         case tts = 0x02
         case control = 0x03
         case event = 0x04
@@ -97,10 +98,10 @@ final class SatelliteLink: @unchecked Sendable {
     private typealias Link = (fd: Int32, id: UInt64)
 
     private let port: UInt16
-    private let onAudio: (UnsafePointer<Float>, Int) -> Void
+    /// Uplink audio: (speech channel, VAD channel, sample count), 16 kHz.
+    private let onAudio: (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void
     private let onDisconnect: () -> Void
     var onWake: ((Int) -> Void)?
-    var onDualAudio: ((UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void)?
 
     private let queue = DispatchQueue(
         label: "atlas.satellite",
@@ -145,7 +146,7 @@ final class SatelliteLink: @unchecked Sendable {
 
     init(
         port: UInt16,
-        onAudio: @escaping (UnsafePointer<Float>, Int) -> Void,
+        onAudio: @escaping (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void,
         onDisconnect: @escaping () -> Void
     ) {
         self.port = port
@@ -286,13 +287,6 @@ final class SatelliteLink: @unchecked Sendable {
         queue.async {
             self.lastDuck = payload
             self.sendFrame(.control, payload)
-        }
-    }
-
-    func stopMusic() {
-        clearMusicBacklog()
-        queue.async {
-            self.sendControl(.musicStop)
         }
     }
 
@@ -510,51 +504,16 @@ final class SatelliteLink: @unchecked Sendable {
     private func handleFrame(type: UInt8, payload: Data) {
         if type == FrameType.micDual.rawValue {
             handleDualMic(payload)
-            return
-        }
-        if type == FrameType.event.rawValue {
-            if payload.first == Event.wake.rawValue {
-                onWake?(payload.count > 1 ? Int(payload[1]) : 0)
-            }
-            return
-        }
-        guard type == FrameType.mic.rawValue else {
-            return
-        }
-        let count = payload.count / 2
-        guard count > 0 else {
-            return
-        }
-
-        debugMicTap?.append(payload)
-
-        var floats = [Float](repeating: 0, count: count)
-        payload.withUnsafeBytes { raw in
-            guard let src = raw.bindMemory(to: Int16.self).baseAddress else {
-                return
-            }
-            vDSP_vflt16(src, 1, &floats, 1, vDSP_Length(count))
-        }
-        var scale: Float = 1.0 / 32_768.0
-        vDSP_vsmul(floats, 1, &scale, &floats, 1, vDSP_Length(count))
-
-        audioQueue.async { [weak self] in
-            guard let self else {
-                return
-            }
-            floats.withUnsafeBufferPointer { buffer in
-                guard let base = buffer.baseAddress else {
-                    return
-                }
-                self.onAudio(base, count)
-            }
+        } else if type == FrameType.event.rawValue,
+            payload.first == Event.wake.rawValue
+        {
+            onWake?(payload.count > 1 ? Int(payload[1]) : 0)
         }
     }
 
+    /// Payload is interleaved s16le [speech, vad] pairs.
     private func handleDualMic(_ payload: Data) {
-        guard let onDualAudio else {
-            return
-        }
+        let onAudio = self.onAudio
         let pairs = payload.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         let count = pairs.count / 2
         guard count > 0 else {
@@ -574,7 +533,7 @@ final class SatelliteLink: @unchecked Sendable {
                     guard let sBase = s.baseAddress, let vBase = v.baseAddress else {
                         return
                     }
-                    onDualAudio(sBase, vBase, count)
+                    onAudio(sBase, vBase, count)
                 }
             }
         }

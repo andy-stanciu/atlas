@@ -1,7 +1,9 @@
 import Foundation
 import Network
 
-final class KokoroWorker: @unchecked Sendable {
+/// Client for the Kokoro TTS server on the desktop (tts-server/tts_server.py).
+/// Wire format is documented at the top of that file.
+final class TTSClient: @unchecked Sendable {
     private let lock = NSLock()
     private var connection: NWConnection?
     private var nextRequestID: UInt32 = 1

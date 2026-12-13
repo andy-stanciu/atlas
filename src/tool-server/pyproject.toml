@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "flask>=3.0,<4.0",
-    "pytest>=9.1.1",
+    "requests>=2.32",
     "speechbrain>=1.1.0",
     "sqlalchemy>=2.0.51",
     "torch>=2.13.0",
@@ -14,6 +14,3 @@ dependencies = [
     "torchcodec>=0.15.0",
     "tzdata>=2024.1",
 ]
-[tool.pytest.ini_options]
-testpaths = ["test"]
-pythonpath = ["."]

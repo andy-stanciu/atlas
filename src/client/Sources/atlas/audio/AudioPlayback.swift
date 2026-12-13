@@ -17,7 +17,7 @@ enum PlaybackPurpose: Equatable {
 
 final class AudioPlayback: @unchecked Sendable {
     private let satellite: SatelliteLink
-    private let kokoro: KokoroWorker
+    private let tts: TTSClient
     private let queue: DispatchQueue
 
     private let beginSpeaking: (PlaybackPurpose) -> Bool
@@ -26,14 +26,14 @@ final class AudioPlayback: @unchecked Sendable {
 
     init(
         satellite: SatelliteLink,
-        kokoro: KokoroWorker,
+        tts: TTSClient,
         queue: DispatchQueue,
         beginSpeaking: @escaping (PlaybackPurpose) -> Bool,
         finishSpeaking: @escaping (PlaybackPurpose) -> Void,
         beginScheduledSpeech: @escaping () -> Bool
     ) {
         self.satellite = satellite
-        self.kokoro = kokoro
+        self.tts = tts
         self.queue = queue
         self.beginSpeaking = beginSpeaking
         self.finishSpeaking = finishSpeaking
@@ -116,15 +116,15 @@ final class AudioPlayback: @unchecked Sendable {
         }
     }
 
-    /// Synthesizes one sentence on the PC, returning 24 kHz s16le PCM.
+    /// Synthesizes one sentence on the desktop TTS server, returning 24 kHz s16le PCM.
     private func synthesize(_ text: String) async throws -> Data {
         try Task.checkCancellation()
 
         return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [kokoro] in
+            queue.async { [tts] in
                 do {
                     let startedAt = CACurrentMediaTime()
-                    let pcm = try kokoro.synthesize(text: text)
+                    let pcm = try tts.synthesize(text: text)
                     let elapsed = CACurrentMediaTime() - startedAt
 
                     Log.timing(

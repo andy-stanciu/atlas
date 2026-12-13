@@ -3,14 +3,15 @@ import QuartzCore
 
 extension VoiceAssistant {
 
-    func handleAudio(samples: UnsafePointer<Float>, vad: UnsafePointer<Float>? = nil, count: Int) {
+    /// `samples` is the speech channel (recorded and sent to STT); `vad` is
+    /// the channel used for the energy-based voice-activity decisions.
+    func handleAudio(samples: UnsafePointer<Float>, vad: UnsafePointer<Float>, count: Int) {
         guard count > 0 else {
             return
         }
 
-        let sense = vad ?? samples
-        let rmsValue = rms(sense, count: count)
-        let peakValue = peak(sense, count: count)
+        let rmsValue = rms(vad, count: count)
+        let peakValue = peak(vad, count: count)
         let voiced =
             rmsValue >= Config.speechThreshold
             || peakValue >= Config.speechPeakThreshold

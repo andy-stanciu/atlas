@@ -14,7 +14,7 @@ final class VoiceAssistant {
         qos: .userInitiated
     )
 
-    let kokoro: KokoroWorker
+    let tts: TTSClient
     let llm = LLMClient()
     let toolServer = ToolServerClient()
     let speakerClient = SpeakerClient()
@@ -91,7 +91,7 @@ final class VoiceAssistant {
     var cachedTools: [ToolDefinition]?
 
     init() throws {
-        kokoro = KokoroWorker()
+        tts = TTSClient()
         speakerEnrollment = SpeakerEnrollmentCoordinator(
             speakerClient: speakerClient,
             llm: llm
@@ -99,8 +99,8 @@ final class VoiceAssistant {
 
         satellite = SatelliteLink(
             port: UInt16(Config.satellitePort),
-            onAudio: { [weak self] samples, count in
-                self?.handleAudio(samples: samples, count: count)
+            onAudio: { [weak self] speech, vad, count in
+                self?.handleAudio(samples: speech, vad: vad, count: count)
             },
             onDisconnect: { [weak self] in
                 self?.handleSatelliteDisconnect()
@@ -109,15 +109,12 @@ final class VoiceAssistant {
         satellite.onWake = { [weak self] replay in
             self?.armWake(replayFrames: replay)
         }
-        satellite.onDualAudio = { [weak self] speech, vad, count in
-            self?.handleAudio(samples: speech, vad: vad, count: count)
-        }
         soundEffects = SoundEffects(satellite: satellite)
         musicStream = MusicStream(satellite: satellite)
 
         playback = AudioPlayback(
             satellite: satellite,
-            kokoro: kokoro,
+            tts: tts,
             queue: ttsQueue,
             beginSpeaking: { [weak self] purpose in
                 self?.beginPlayback(purpose: purpose) ?? false

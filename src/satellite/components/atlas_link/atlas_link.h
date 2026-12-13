@@ -4,13 +4,15 @@
 // over a raw TCP frame protocol, mixes voice with ducked music into the
 // speaker, and renders the LED ring locally.
 //
-// Uplink: the forked i2s_audio mic delivers 16 kHz s32le stereo; the left
-// channel is extracted as s16le into a PSRAM ring that runs continuously.
-// Nothing is sent while idle: a wake word (or a host CTRL_LISTEN hold) opens
-// the stream, and a wake replays WAKE_PREROLL_FRAMES of ring history first.
-// Downlink voice: 24 kHz s16le mono on the
-// wire, upsampled 2x (half-band FIR) to the 48 kHz stereo stream the I2S bus
-// and the XVF3800 AEC reference require. Downlink music: 48 kHz s16le stereo.
+// Uplink: the forked i2s_audio mic delivers 16 kHz s32le stereo from the
+// XVF3800 (left = comms channel, right = ASR channel). Each sample pair is
+// packed as s16le [stt, vad] (channels picked by MIC_STT_CHANNEL /
+// MIC_VAD_CHANNEL) into a PSRAM ring that runs continuously. Nothing is sent
+// while idle: a wake word (or a host CTRL_LISTEN hold) opens the stream as
+// FRAME_MIC2 frames, and a wake replays WAKE_PREROLL_FRAMES of ring history
+// first. Downlink voice: 24 kHz s16le mono on the wire, upsampled 2x
+// (half-band FIR) to the 48 kHz stereo stream the I2S bus and the XVF3800 AEC
+// reference require. Downlink music: 48 kHz s16le stereo.
 // Output mixing: out = voice + lowpass(music) * duck. The low-pass cutoff
 // ramps in lockstep with the duck gain.
 //
@@ -55,10 +57,10 @@ namespace esphome
 
     // ---- Wire protocol ----
 
-    // Frame layout: [u32 LE payload_len][u8 type][payload]
+    // Frame layout: [u32 LE payload_len][u8 type][payload]. Mirrored by
+    // SatelliteLink.swift in the Atlas client.
     enum FrameType : uint8_t
     {
-      FRAME_MIC = 0x01,
       FRAME_TTS = 0x02,
       FRAME_CTRL = 0x03,
       FRAME_EVENT = 0x04,
@@ -98,15 +100,16 @@ namespace esphome
 
     // ---- Constants ----
 
+    // Uplink channel selection (0 = left/comms, 1 = right/ASR) and the STT
+    // channel's gain in Q8 (256 = unity).
     static constexpr size_t MIC_STT_CHANNEL = 1;
+    static constexpr size_t MIC_VAD_CHANNEL = 0;
     static constexpr int32_t MIC_STT_GAIN_Q8 = 256;
 
     // Frame sizes: 20 ms of audio per frame on every path.
-    static constexpr size_t FRAME_SAMPLES = 320;             // 20 ms @ 16 kHz
-    static constexpr size_t FRAME_BYTES = FRAME_SAMPLES * 2; // s16le mono
-    static constexpr size_t MIC_FRAME_BYTES = FRAME_BYTES * 2; // s16le stereo: [stt, vad]
-    static constexpr size_t MIC_VAD_CHANNEL = 0;               // 0 = left (comms), 1 = right (ASR)
-    static constexpr size_t MUSIC_BYTES = 3840;              // 20 ms @ 48 kHz s16 stereo
+    static constexpr size_t FRAME_SAMPLES = 320;                 // 20 ms @ 16 kHz
+    static constexpr size_t MIC_FRAME_BYTES = FRAME_SAMPLES * 4; // s16le [stt, vad] pairs
+    static constexpr size_t MUSIC_BYTES = 3840;                  // 20 ms @ 48 kHz s16 stereo
 
     // Largest legitimate downlink payload is MUSIC_BYTES; anything bigger is
     // a corrupt header and must not size the receive buffer.
@@ -146,8 +149,9 @@ namespace esphome
     static constexpr uint32_t DIAG_MAIN_GAP_WARN_MS = 300;
     static constexpr uint32_t DIAG_WARN_INTERVAL_MS = 1000;
 
-    // Asymmetric duck ramp: falling fast (barge-in wins in ~80 ms), rising
-    // slow (~5s full range) so restores and music fade-ins are gentle.
+    // Asymmetric duck ramp, applied once per 20 ms output frame: falling fast
+    // (full range in ~80 ms, so barge-in wins), rising slow (full range in
+    // ~8 s) so restores and music fade-ins are gentle.
     static constexpr float DUCK_STEP_DOWN = 0.25f;
     static constexpr float DUCK_STEP_UP = 0.0025f;
 

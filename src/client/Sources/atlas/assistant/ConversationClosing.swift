@@ -20,10 +20,12 @@ enum ConversationClosing {
         guard !text.isEmpty else {
             return Evaluation(result: .none, requestRemainder: nil)
         }
-        guard text.hasSuffix(" atlas") || text.hasSuffix(" alice") else {
+        guard
+            let wakeWord = Config.wakeWords.first(where: { text.hasSuffix(" " + $0) })
+        else {
             return Evaluation(result: .none, requestRemainder: nil)
         }
-        text = String(text.dropLast(" atlas".count))
+        text = String(text.dropLast(wakeWord.count + 1))
             .trimmingCharacters(in: .whitespaces)
 
         let phrases = [

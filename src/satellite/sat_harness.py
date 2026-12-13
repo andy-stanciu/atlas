@@ -1,3 +1,20 @@
+"""Bench harness for the satellite firmware, standing in for the Atlas client.
+
+Quit the Atlas client first (both listen on :8765), then run
+`python3 sat_harness.py` and wait for the satellite to connect. Uplink audio is
+recorded to uplink-<ts>.wav as 16 kHz stereo [stt, vad]. Commands:
+
+  listen on|off     hold the uplink open / close it (CTRL_LISTEN)
+  play <wav>        stream a 24 kHz mono s16le WAV as TTS
+  tone <secs>       440 Hz TTS test tone
+  flush             interrupt TTS (CTRL_FLUSH), prints flush round-trip time
+  blast <secs>      unpaced TTS frames with the gate closed (throughput test)
+  musicblast <secs> unpaced silent music frames
+  musicpace <secs>  silent music frames paced at 20 ms
+  stats             uplink frame count
+  quit
+"""
+
 import asyncio
 import math
 import struct
@@ -6,8 +23,9 @@ import time
 import wave
 
 PORT = 8765
-MIC, TTS, CTRL, EV, MUSIC = 0x01, 0x02, 0x03, 0x04, 0x05
-CTRL_FLUSH, CTRL_TTS_START = 0x01, 0x02
+TTS, CTRL, EV, MUSIC, MIC2 = 0x02, 0x03, 0x04, 0x05, 0x06
+CTRL_FLUSH, CTRL_TTS_START, CTRL_LISTEN = 0x01, 0x02, 0x06
+EV_FLUSHED, EV_WAKE = 0x01, 0x02
 
 session = None
 
@@ -18,12 +36,13 @@ class Session:
         self.writer = writer
         name = f"uplink-{int(time.time())}.wav"
         self.wav = wave.open(name, "wb")
-        self.wav.setnchannels(1)
+        self.wav.setnchannels(2)
         self.wav.setsampwidth(2)
-        self.wav.setframerate(16000)  # mic uplink is 16 kHz s16le mono
+        self.wav.setframerate(16000)  # mic uplink is 16 kHz s16le [stt, vad]
         self.frames = 0
         self.flush_t = None
         self.play_fut = None
+        self.listening = False
         self.last_rx = time.monotonic()
         print(f"recording uplink -> {name}")
 
@@ -37,23 +56,32 @@ class Session:
             ftype = hdr[4]
             payload = await self.reader.readexactly(n) if n else b""
             self.last_rx = time.monotonic()
-            if ftype == MIC:
+            if ftype == MIC2:
                 self.wav.writeframes(payload)
                 self.frames += 1
-            elif ftype == EV and payload == b"\x01" and self.flush_t is not None:
+            elif ftype == EV and payload[:1] == bytes([EV_WAKE]):
+                replay = payload[1] if len(payload) > 1 else 0
+                print(f"\nwake word (replaying {replay} frames); uplink open ~10s unless held")
+            elif ftype == EV and payload == bytes([EV_FLUSHED]) and self.flush_t is not None:
                 print(f"\nflush rtt: {(time.monotonic() - self.flush_t) * 1000:.1f} ms")
                 self.flush_t = None
 
     async def watchdog(self):
+        # The uplink is only streamed while open, so silence is expected
+        # otherwise; warn only while the harness holds it open.
         warned = False
         while True:
             await asyncio.sleep(1)
             quiet = time.monotonic() - self.last_rx
-            if quiet > 3 and not warned:
+            if self.listening and quiet > 3 and not warned:
                 warned = True
                 print(f"\n!! uplink silent for {quiet:.0f}s (device wedged?)")
             elif quiet <= 3:
                 warned = False
+
+    def listen(self, on):
+        self.listening = on
+        self.send(CTRL, bytes([CTRL_LISTEN, 1 if on else 0]))
 
     async def musicblast(self, seconds, pace=None):
         frame = bytes(3840)
@@ -207,6 +235,8 @@ def repl(loop):
                 session.musicblast(float(arg), pace=20), loop
             )
             fut.add_done_callback(run_done)
+        elif cmd == "listen" and arg in ("on", "off") and session:
+            loop.call_soon_threadsafe(session.listen, arg == "on")
         elif cmd == "flush" and session:
             loop.call_soon_threadsafe(session.flush)
         elif cmd == "stats" and session:
