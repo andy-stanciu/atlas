@@ -32,7 +32,7 @@ struct Config {
     static let llmMaxTokens = 400
     static let maxToolLoopSteps = 16
     static let lowLatencyMode = true
-    static let verboseToolCalling = true
+    static let verboseToolCalling = false
     static let enableToolCallSfx = false
     static let llmPrefixStabilityCheck = false
     static let maxHistoryMessages = 24
@@ -110,7 +110,7 @@ struct Config {
     }()
 
     // Debug logging
-    static let debugAudioLevels = true
+    static let debugAudioLevels = false
     static let debugMicRecording = false
     static let debugTurnRecording = false
     static let debugDownlinkStats = false

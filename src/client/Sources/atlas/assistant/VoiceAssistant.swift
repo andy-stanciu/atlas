@@ -1,7 +1,20 @@
-import AVFoundation
 import Foundation
 import QuartzCore
 
+/// The turn-taking brain. Audio arrives through `handleAudio`; everything
+/// else it talks to is behind `AssistantDependencies`, so tests can drive it
+/// with fakes. `AtlasRuntime` wires up the live dependencies.
+///
+/// Turn model (see Turn.swift):
+/// - A *user turn* (`pendingTurn`) is one or more recorded speech segments.
+///   It stays open until Atlas starts audibly responding to it.
+/// - Each user turn runs as one or more *attempts* (`activeTurn`), each with a
+///   new monotonically increasing turn ID. Speech before Atlas starts
+///   responding holds the attempt; if the new speech has words, the attempt
+///   is voided and a new one runs over all of the turn's segments.
+/// - Speech after Atlas started responding is a barge-in: the attempt is
+///   interrupted, history keeps only what the user heard, and a new turn
+///   starts.
 final class VoiceAssistant {
     let lock = NSRecursiveLock()
 
@@ -14,20 +27,16 @@ final class VoiceAssistant {
         qos: .userInitiated
     )
 
-    let tts: TTSClient
-    let llm = LLMClient()
-    let toolServer = ToolServerClient()
-    let speakerClient = SpeakerClient()
+    let satellite: any SatelliteOutput
+    let soundEffects: any SoundEffectPlaying
+    let llm: any AssistantLLM
+    let toolServer: any SpeechQueueServing
+    let speakerClient: any SpeakerIdentifying
+    let makeRecognizer: SpeechRecognizerFactory
+    let settings: AssistantSettings
+    let now: @Sendable () -> CFTimeInterval
     let speakerEnrollment: SpeakerEnrollmentCoordinator
-    var sttClient: STTClient?
-    var recognizerFeedChain: Task<Void, Never> = Task {}
-    var sttHealthCheckTask: Task<Void, Never> = Task {}
-    var currentPauseScore: Double = 0
-
-    var satellite: SatelliteLink!
-    var soundEffects: SoundEffects!
-    var playback: AudioPlayback!
-    var musicStream: MusicStream!
+    let playback: AudioPlayback
     var notificationCoordinator: NotificationCoordinator?
 
     var state: AssistantState = .listening {
@@ -68,10 +77,28 @@ final class VoiceAssistant {
     var conversationTimeoutWorkItem: DispatchWorkItem?
     var shouldEndConversationAfterSpeech = false
 
-    var activeTurnID: UUID?
-    var activeTurnText: String?
-    var activeTurnSpeaker: SpeakerIdentity?
-    var generationTask: Task<Void, Never>?
+    // MARK: Turns
+
+    var nextTurnID = 1
+    var nextSegmentID = 1
+    /// The generation attempt that may currently speak, run tools, and commit.
+    var activeTurn: TurnContext?
+    /// The user turn being collected; nil once Atlas starts responding to it.
+    var pendingTurn: PendingUserTurn?
+    /// The STT session for the segment being recorded.
+    var currentSegment: RecognizerSegment?
+    var currentPauseScore: Double = 0
+    /// Set by a barge-in; carried into the next user turn's instructions.
+    var pendingInterruptionNote: String?
+
+    // MARK: Playback
+
+    /// Bumped whenever playback is flushed, so completions of dropped
+    /// buffers are ignored.
+    var playbackEpoch = 0
+    /// The attempt whose response audio is playing (for trimming history to
+    /// what was heard on barge-in).
+    var speakingTurn: TurnContext?
     var currentPlaybackPurpose: PlaybackPurpose? {
         didSet {
             updateLEDState()
@@ -82,7 +109,6 @@ final class VoiceAssistant {
             updateLEDState()
         }
     }
-    var pendingMergedText: String?
     var lastThinkingFiller: String?
 
     var history = [
@@ -90,91 +116,30 @@ final class VoiceAssistant {
     ]
     var cachedTools: [ToolDefinition]?
 
-    init() throws {
-        tts = TTSClient()
+    init(dependencies: AssistantDependencies) {
+        satellite = dependencies.satellite
+        soundEffects = dependencies.soundEffects
+        llm = dependencies.llm
+        toolServer = dependencies.toolServer
+        speakerClient = dependencies.speaker
+        makeRecognizer = dependencies.makeRecognizer
+        settings = dependencies.settings
+        now = dependencies.now
         speakerEnrollment = SpeakerEnrollmentCoordinator(
-            speakerClient: speakerClient,
-            llm: llm
+            speakerClient: dependencies.speaker,
+            llm: dependencies.llm
         )
 
-        satellite = SatelliteLink(
-            port: UInt16(Config.satellitePort),
-            onAudio: { [weak self] speech, vad, count in
-                self?.handleAudio(samples: speech, vad: vad, count: count)
-            },
-            onDisconnect: { [weak self] in
-                self?.handleSatelliteDisconnect()
-            }
-        )
-        satellite.onWake = { [weak self] replay in
-            self?.armWake(replayFrames: replay)
-        }
-        soundEffects = SoundEffects(satellite: satellite)
-        musicStream = MusicStream(satellite: satellite)
-
-        playback = AudioPlayback(
-            satellite: satellite,
-            tts: tts,
-            queue: ttsQueue,
-            beginSpeaking: { [weak self] purpose in
-                self?.beginPlayback(purpose: purpose) ?? false
-            },
-            finishSpeaking: { [weak self] purpose in
-                self?.bufferFinished(purpose: purpose)
-            },
-            beginScheduledSpeech: { [weak self] in
-                self?.beginScheduledSpeech() ?? false
-            },
-        )
-
-        let lock = self.lock
-        sttClient = STTClient(
-            onPauseScoreUpdate: { [weak self] score in
-                lock.withLock { self?.currentPauseScore = score }
-            },
-            onWordReceived: { [weak self] in
-                self?.handleWordReceived()
-            }
-        )
-
-        sttHealthCheckTask = Task { [weak self] in
-            guard let client = self?.sttClient else { return }
-            do {
-                try await client.verifyReachable()
-                Log.system("Atlas STT server is reachable.")
-            } catch {
-                fatalError(
-                    "Could not reach the Atlas STT server — make sure the "
-                        + "'atlas-stt' systemd service is running on the desktop: "
-                        + error.localizedDescription
-                )
-            }
-        }
+        playback = AudioPlayback(tts: dependencies.tts, queue: ttsQueue)
     }
 
     deinit {
         notificationCoordinator = nil
     }
 
-    func start() async throws {
-        Log.system("Checking connectivity to the Atlas STT server...")
-        await sttHealthCheckTask.value
-
-        try satellite.start()
-        musicStream.start()
-        startNotificationCoordinator()
-
-        Log.system(
-            """
-            Satellite listener started on port \(Config.satellitePort).
-            Waiting for the satellite to connect...
-            """
-        )
-    }
-
-    internal func isCurrentTurn(_ turnID: UUID) -> Bool {
+    func isCurrentTurn(_ turn: TurnContext) -> Bool {
         lock.withLock {
-            activeTurnID == turnID
+            activeTurn === turn && !turn.voided
         }
     }
 
@@ -193,6 +158,6 @@ final class VoiceAssistant {
                     : .speaking
             }
         }
-        satellite?.setLEDState(ledState)
+        satellite.setLEDState(ledState)
     }
 }

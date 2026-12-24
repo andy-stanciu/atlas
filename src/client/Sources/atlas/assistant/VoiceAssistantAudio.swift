@@ -40,10 +40,6 @@ extension VoiceAssistant {
 
         let pcm = floatToPCM16(samples, count: count)
 
-        var completedRecording: Data?
-        var completedSampleRate: Double?
-        var shouldStopPlayback = false
-
         lock.lock()
         defer {
             lock.unlock()
@@ -55,22 +51,14 @@ extension VoiceAssistant {
             speechFrames = voiced ? speechFrames + 1 : 0
 
             if speechFrames >= Config.startSpeechFrames {
-                state = .recording
-                processingTurnIsLive = false
-                recording = joinedPreRoll()
-                silenceFrames = 0
-                clearPreRoll()
-                beginRecognizerSession(preRoll: recording)
+                startRecordingSegment()
                 Log.blank()
                 Log.system("Listening...", terminator: "")
             }
 
         case .recording:
             recording.append(pcm)
-            let rate = Int(recordingSampleRate.rounded())
-            feedRecognizer { client in
-                try? await client.appendPCM16(pcm, sourceSampleRate: rate)
-            }
+            currentSegment?.append(pcm, sampleRate: Int(recordingSampleRate.rounded()))
 
             if voiced {
                 silenceFrames = 0
@@ -112,118 +100,118 @@ extension VoiceAssistant {
             }
 
             if reachedFallbackSilence || reachedSpeculativeSilence {
-                if recording.count >= Config.minimumRecordingBytes {
-                    completedRecording = recording
-                    completedSampleRate = recordingSampleRate
-                    state = .processing
-                } else {
-                    cancelRecognizerSession()
-                    state = .listening
-                }
-
-                recording = Data()
-                speechFrames = 0
-                silenceFrames = 0
-                clearPreRoll()
+                endRecordingSegment()
             }
 
-        case .speaking:
+        case .processing, .speaking:
             appendToPreRoll(pcm)
             speechFrames = voiced ? speechFrames + 1 : 0
-            let elapsedSinceSpeaking = CACurrentMediaTime() - speakingStartedAt
-
-            if speechFrames >= Config.interruptSpeechFrames,
-                elapsedSinceSpeaking >= Config.interruptGracePeriodSeconds
-            {
-                let mergeIntoPendingTurn =
-                    currentPlaybackPurpose == .thinkingFiller
-
-                if mergeIntoPendingTurn {
-                    pendingMergedText = activeTurnText
-                } else {
-                    pendingMergedText = nil
-                }
-
-                generationTask?.cancel()
-                activeTurnID = nil
-                activeTurnText = nil
-                activeTurnSpeaker = nil
-                currentPlaybackPurpose = nil
-
-                state = .recording
-                recording = joinedPreRoll()
-                silenceFrames = 0
-                speechFrames = 0
-                clearPreRoll()
-                beginRecognizerSession(preRoll: recording)
-                shouldStopPlayback = true
-                shouldEndConversationAfterSpeech = false
-            }
-
-        case .processing:
-            appendToPreRoll(pcm)
-        }
-
-        if shouldStopPlayback {
-            ttsQueue.async { [weak self] in
-                guard let self else {
-                    return
-                }
-
-                self.cancelConversationTimeout()
-                self.satellite.interruptPlayback()
-
-                self.lock.withLock {
-                    self.queuedAudioBuffers = 0
-                    self.currentPlaybackPurpose = nil
-                }
-                Log.blank()
-                Log.system("Interrupted. Listening...", terminator: "")
-            }
-        }
-
-        if let completedRecording, let completedSampleRate {
-            Task {
-                if Config.debugTurnRecording {
-                    let url = URL(
-                        fileURLWithPath:
-                            Config.debugTurnRecordingPath
-                            + "/atlas-turn-\(Int(Date().timeIntervalSince1970 * 1000)).wav"
-                    )
-                    try? writeWAV(
-                        pcm: completedRecording,
-                        sampleRate: Int(completedSampleRate),
-                        to: url
-                    )
-                }
-                await self.processTurn(
-                    pcm: completedRecording,
-                    sampleRate: completedSampleRate
-                )
-            }
+            reactToSpeechWhileBusy()
         }
     }
 
-    func handleSatelliteDisconnect() {
-        var wasRecording = false
+    /// The user is talking while Atlas is working on or speaking a response.
+    /// Call under the lock.
+    ///
+    /// - Before Atlas starts responding to the user's turn (thinking, or only
+    ///   a filler playing), it's a continuation: the attempt is put on hold
+    ///   and the new speech becomes another segment of the same turn.
+    /// - Once Atlas has started responding (reply audio or a tool cue), it's
+    ///   an immediate barge-in: no grace period, and a new turn.
+    /// - When Atlas spoke unprompted (reminder, announcement, proactive
+    ///   question), the barge-in waits out a short grace period.
+    private func reactToSpeechWhileBusy() {
+        let purpose = state == .speaking ? currentPlaybackPurpose : nil
+        let turn = activeTurn.flatMap { $0.finished ? nil : $0 }
+        let proactiveSpeech =
+            purpose?.hasInterruptGracePeriod == true
+            || (turn?.kind == .proactive && turn?.utteranceStarted == true)
 
+        if proactiveSpeech {
+            guard speechFrames >= Config.interruptSpeechFrames,
+                now() - speakingStartedAt >= Config.interruptGracePeriodSeconds
+            else {
+                return
+            }
+            bargeIn()
+            return
+        }
+
+        if turn?.utteranceStarted == true || purpose == .response {
+            guard speechFrames >= Config.interruptSpeechFrames else {
+                return
+            }
+            bargeIn()
+            return
+        }
+
+        if let turn, turn.kind == .proactive {
+            // Atlas was about to speak unprompted; the user comes first.
+            guard speechFrames >= Config.startSpeechFrames else {
+                return
+            }
+            supersede(turn)
+            startRecordingSegment()
+            Log.blank()
+            Log.system("Listening...", terminator: "")
+            return
+        }
+
+        guard speechFrames >= Config.startSpeechFrames else {
+            return
+        }
+        if purpose == .thinkingFiller {
+            flushPlayback()
+        }
+        if let attempt = pendingTurn?.attempt, !attempt.voided {
+            attempt.hold()
+        }
+        startRecordingSegment()
+        Log.blank()
+        Log.system("Still listening...", terminator: "")
+    }
+
+    /// Cuts Atlas off and starts a new turn. Call under the lock.
+    private func bargeIn() {
+        let interrupted =
+            speakingTurn
+            ?? activeTurn.flatMap { $0.utteranceStarted ? $0 : nil }
+
+        if let turn = activeTurn {
+            supersede(turn)
+        }
+        if let interrupted, interrupted.kind == .user {
+            recordInterruptedHistory(interrupted)
+            pendingInterruptionNote = SystemPrompts.userInterruptedInstruction
+        }
+
+        flushPlayback()
+        shouldEndConversationAfterSpeech = false
+        conversationTimeoutWorkItem?.cancel()
+        conversationTimeoutWorkItem = nil
+        startRecordingSegment()
+
+        Log.blank()
+        Log.system("Interrupted. Listening...", terminator: "")
+    }
+
+    func handleSatelliteDisconnect() {
         lock.withLock {
-            wasRecording = state == .recording
+            abandonTurns()
+            playbackEpoch += 1
+            queuedAudioBuffers = 0
+            currentPlaybackPurpose = nil
+            speakingTurn = nil
             state = .listening
             processingTurnIsLive = false
             recording = Data()
             speechFrames = 0
             silenceFrames = 0
             clearPreRoll()
-            queuedAudioBuffers = 0
             wakeReplayFrames = 0
-            currentPlaybackPurpose = nil
         }
         if lock.withLock({ conversationActive }) {
             armConversationTimeoutIfNeeded()
-        }
-        if wasRecording {
-            cancelRecognizerSession()
         }
     }
 

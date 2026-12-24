@@ -2,7 +2,7 @@
 
 The Swift executable `atlas` is the brain of Atlas. It runs on the Mac and owns everything in a conversation: the satellite connection, turn-taking, speech recognition, the LLM tool loop, speech synthesis, scheduled speech (reminders and announcements), speaker enrollment, and music streaming to the satellite.
 
-It's a single SwiftPM target (`Package.swift`, macOS 14+) with no external dependencies.
+It's a SwiftPM executable target (`Package.swift`, macOS 14+) with no external dependencies, plus a unit-test target (`Tests/atlasTests`).
 
 ## Running
 
@@ -10,6 +10,7 @@ It's a single SwiftPM target (`Package.swift`, macOS 14+) with no external depen
 swift build
 swift run atlas                 # normal operation
 swift run atlas --test          # regression suite (see below)
+./test.sh                       # turn-taking unit tests (see below)
 ```
 
 On start-up the client:
@@ -67,7 +68,7 @@ flowchart TB
     VA --> SEC --> SPK
     VA --> PP
     VA --> PB --> TTSC
-    PB -- "TTS frames" --> SAT
+    VA -- "TTS frames" --> SAT
     SFX --> SAT
     MS -- "music frames" --> SAT
     NC -- "poll /speech/next" --> TSC
@@ -79,20 +80,22 @@ flowchart TB
 | Path | Responsibility |
 |---|---|
 | `main.swift` | Entry point: runs the assistant, or the regression suite with `--test`. |
+| `AtlasRuntime.swift` | Wires the live satellite link, STT/TTS/LLM/tool/speaker clients, and music stream into a `VoiceAssistant`. |
 | `Config.swift` | All constants and env overrides. |
 | `Models.swift`, `JSONValue.swift` | OpenAI chat/tool wire types; tool-server and speaker response types. |
 | `Log.swift`, `PersistentLog.swift` | Colored console logging with per-category switches; session/conversation/turn logs on disk. |
-| `assistant/VoiceAssistant.swift` | Core object: state, dependencies, LED state mapping. Behavior is split into extensions: |
-| `assistant/VoiceAssistantAudio.swift` | Per-frame VAD, pre-roll, endpointing, barge-in. |
+| `assistant/VoiceAssistant.swift` | Core object: state, injected dependencies, LED state mapping. Behavior is split into extensions: |
+| `assistant/Turn.swift` | `TurnContext` (one generation attempt: ID, hold gate, progress, spoken sentences), `PendingUserTurn` (the segments of one user turn), `RecognizerSegment` (one STT session). |
+| `assistant/VoiceAssistantAudio.swift` | Per-frame VAD, pre-roll, endpointing; continuation vs. barge-in while Atlas is busy. |
 | `assistant/VoiceAssistantWake.swift` | Wake events from the satellite, uplink hold, first-turn text. |
-| `assistant/VoiceAssistantSTT.swift` | Serialized feeding of the STT session. |
-| `assistant/VoiceAssistantTurns.swift` | A finished recording → transcript → speaker ID → closing detection → generation turn. |
-| `assistant/ToolLoop.swift` | Runs `ConversationEngine` for a turn, streams sentences to TTS, updates and trims history. |
+| `assistant/VoiceAssistantSTT.swift` | Recording segments: one STT session each, word events, end of segment. |
+| `assistant/VoiceAssistantTurns.swift` | Turn lifecycle: start/hold/void/supersede attempts; transcript → speaker ID → closing detection → generation → history commit; trimming history on barge-in; proactive turns. |
+| `assistant/ToolLoop.swift` | Runs `ConversationEngine` for an attempt and streams its sentences to TTS. |
 | `assistant/VoiceAssistantConversation.swift` | Conversation start/end, timeouts, per-conversation tool cache, wake-word matching. |
-| `assistant/VoiceAssistantPlayback.swift` | Playback bookkeeping, thinking fillers, tool cues, reminder/announcement delivery. |
+| `assistant/VoiceAssistantPlayback.swift` | Playback bookkeeping (epochs, the hold gate), thinking fillers, tool cues, reminder/announcement delivery. |
 | `assistant/VoiceAssistantMusic.swift` | Music duck target from assistant state. |
 | `assistant/ConversationEngine.swift` | LLM ↔ tool loop (≤ `maxToolLoopSteps`), forced `address_reminder` when a reminder is active. Also used by the regression suite. |
-| `assistant/ConversationDependencies.swift` | `LLMServing`/`ToolServing` protocols so the engine can run against fakes. |
+| `assistant/ConversationDependencies.swift` | Protocols for everything the assistant talks to (satellite, sfx, TTS, STT sessions, LLM, tool server, speaker service), so the engine and the assistant can run against fakes. |
 | `assistant/SystemPrompts.swift` | The main system prompt and every per-turn instruction. |
 | `assistant/SentenceAccumulator.swift` | Splits the streamed reply into speakable chunks (≥ 50 chars per sentence, forced split near 300). |
 | `assistant/ReplyPostProcessor.swift` | Drops emoji and trailing "anything else?" offers; spells clock times as words. |
@@ -106,12 +109,13 @@ flowchart TB
 | `networking/TTSClient.swift` | Kokoro TTS client (one request at a time, auto-reconnect). |
 | `networking/ToolServerClient.swift`, `SpeakerClient.swift` | Tool server HTTP API. |
 | `notifications/` | `NotificationCoordinator` (actor): polls the speech queue, repeats reminders, tracks acknowledgement. |
-| `audio/AudioPlayback.swift` | Synthesize → scale → enqueue on the satellite, with turn-ID checks so stale audio is dropped. |
+| `audio/AudioPlayback.swift` | Playback purposes; serialized TTS synthesis that skips sentences whose turn went stale. |
 | `audio/SoundEffects.swift` | Bundled MP3/WAV cues decoded to 24 kHz PCM. |
 | `audio/MusicStream.swift` | Reads 44.1 kHz stereo PCM from the librespot FIFO, resamples to 48 kHz, paces 20 ms frames. |
 | `audio/WAVUtilities.swift` | WAV writing. |
 | `resources/sfx/` | Startup/shutdown/reminder/announcement sounds and per-tool spoken cues. |
 | `test/` | Regression suite. |
+| `../Tests/atlasTests/` | Turn-taking unit tests with fakes for every dependency. |
 
 ## Turn-taking
 
@@ -119,20 +123,33 @@ flowchart TB
 stateDiagram-v2
     [*] --> listening
     listening --> recording: wake event, or 4 voiced frames<br/>while a conversation is open
-    recording --> processing: end of turn
-    recording --> listening: too short
+    recording --> processing: end of segment
+    processing --> recording: more speech before Atlas responds<br/>(continuation: attempt on hold)
     processing --> speaking: first audio queued
-    processing --> listening: no wake word / no speech / error
-    speaking --> recording: barge-in (4 voiced frames after 1 s)
-    speaking --> listening: playback drained
+    processing --> listening: no wake word / no speech / nothing to say / error
+    speaking --> processing: playback drained, turn still working
+    speaking --> recording: barge-in
+    processing --> recording: barge-in after a tool cue
+    speaking --> listening: playback drained, turn done
     listening --> [*]: 5 s idle → conversation ends
 ```
 
 - **VAD:** a frame counts as voiced when the VAD channel's RMS ≥ 0.035 or peak ≥ 0.08. An 800 ms pre-roll is kept so the start of a follow-up turn isn't clipped. Wake turns use the satellite's own replayed pre-roll instead.
-- **Endpointing:** Kyutai's pause score is smoothed (fast rise, slow fall). A turn ends early when the score is ≥ 0.7 after 15 silent frames (~300 ms); otherwise it ends after 125 silent frames (2.5 s).
+- **Endpointing:** Kyutai's pause score is smoothed (fast rise, slow fall). A segment ends early when the score is ≥ 0.7 after 15 silent frames (~300 ms); otherwise it ends after 125 silent frames (2.5 s).
 - **Wake vs. follow-up:** outside a conversation, a turn is only accepted if the satellite reported a wake word or the transcript contains a wake word (`Config.wakeWords`). The wake word itself is stripped and the first turn is sent to the LLM as "Hey Atlas, …".
 - **Conversation lifetime:** each recognized word resets a 5 s timeout. The timeout starts again when playback drains. When the conversation ends, history is reset and the shutdown sound plays.
-- **Barge-in:** stops playback on the satellite (`CTRL_FLUSH`) and cancels the generation task. If the interrupted audio was a thinking filler, the pending user text is merged into the new turn.
+
+### Turns and attempts
+
+A **user turn** (`PendingUserTurn`) is one or more recorded **segments**, each with its own STT session. Atlas answers it with an **attempt** (`TurnContext`): speaker ID → enrollment/closing/reminder handling → LLM and tools → TTS → history commit. Every attempt gets a new, increasing turn ID, and `activeTurn` is the only attempt allowed to act. Superseding an attempt cancels its task (STT finishing, speaker ID, the tool loop, the sentence speaker), stale TTS requests are skipped before synthesis, and completions from flushed audio are ignored by playback epoch. Each step with a side effect checks the attempt is still current, under the lock.
+
+An attempt can be **on hold**. A held attempt keeps generating but waits at its gates: before side effects, before each tool batch, before playing any audio, and before committing history (`whenReleased`).
+
+The line between continuing a turn and interrupting it is the moment Atlas audibly starts responding: the first reply audio or a tool cue. A thinking filler doesn't count.
+
+- **Continuation (before Atlas responds):** new speech puts the attempt on hold and records another segment of the same turn. A playing filler is flushed. On the segment's first STT word the attempt is voided. When the user stops, a new attempt runs over the whole turn ("turn on the lights" + "in the kitchen"). If the voided attempt had already run tools, their calls and results are carried forward and the new words go in as a follow-up message, so nothing runs twice. If the segment had no words (noise), the held attempt resumes.
+- **Barge-in (after Atlas responds):** immediate, with no grace period. Playback is flushed, the attempt is superseded, and a new turn starts. History keeps what the user heard: completed tool rounds plus only the reply sentences that started playing. The next turn's trailing instructions tell the model it was interrupted.
+- **Proactive speech** (reminders, announcements, and turns Atlas starts itself, such as asking a new speaker's name) can only be barged into after `Config.interruptGracePeriodSeconds` (1 s). A proactive turn that hasn't spoken yet gives way as soon as the user talks: it's cancelled and the name request is rescheduled.
 
 ## Conversation engine and prompts
 
@@ -186,6 +203,10 @@ The `print*Debug` / `debug*` switches in `Config.swift` enable extra console cat
 Each case can assert required/forbidden tools, argument values or substrings, call counts and call order. The process exits non-zero if any case fails, and the full output is saved to `logs/regression/regression-<timestamp>.txt`.
 
 To add a case, append to the relevant `RegressionCases+<Area>.swift` file. If it uses a new tool, give the tool a canned result in `RegressionToolServer`.
+
+## Unit tests
+
+`./test.sh` runs `Tests/atlasTests` with swift-testing. It's a wrapper for `swift test`: with only the Command Line Tools installed, it adds the framework search paths swift-testing needs. The tests drive a real `VoiceAssistant` through `handleAudio`, with fakes for the satellite (timed playback), STT (scripted transcripts), LLM (scripted steps that can wait on a gate), TTS, tools, and the speaker service. A test takes about a second and needs no network. They cover continuation, noise during processing, barge-in timing and history trimming, the reminder grace period, tool-context carry-over, and tool cues and fillers.
 
 ## Tool cues
 

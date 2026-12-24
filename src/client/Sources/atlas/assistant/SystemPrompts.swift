@@ -199,4 +199,22 @@ enum SystemPrompts {
         goodbye. Do not end with a follow-up question (for example, "Is there 
         anything else?") — the conversation ends after this reply.
         """
+
+    static let userInterruptedInstruction = """
+        (System note — not spoken by the user: they interrupted your previous 
+        reply. Your previous message in this conversation contains only the 
+        part they heard before cutting in.)
+
+        Respond to what they just said. Don't repeat what you already said 
+        unless they ask for it.
+        """
+
+    static let userContinuedInstruction = """
+        (System note — not spoken by the user: they kept talking while you 
+        were working on their previous message. The tool calls above already 
+        ran.)
+
+        Treat both of their messages as one request. Don't run a tool again 
+        unless their addition changes what's needed; if it does, correct it.
+        """
 }

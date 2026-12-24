@@ -1,8 +1,8 @@
 import Foundation
 
 final class SpeakerEnrollmentCoordinator {
-    private let speakerClient: SpeakerClient
-    private let llm: LLMClient
+    private let speakerClient: any SpeakerIdentifying
+    private let llm: any AssistantLLM
 
     private var anonymousProfileID: Int?
     private var latestUnknownSpeakerWAV: URL?
@@ -14,7 +14,7 @@ final class SpeakerEnrollmentCoordinator {
         nameRequestPending && !isAwaitingName
     }
 
-    init(speakerClient: SpeakerClient, llm: LLMClient) {
+    init(speakerClient: any SpeakerIdentifying, llm: any AssistantLLM) {
         self.speakerClient = speakerClient
         self.llm = llm
     }

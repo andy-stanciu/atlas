@@ -87,6 +87,7 @@ final class SatelliteLink: @unchecked Sendable {
 
     private struct Burst {
         let pcm: Data
+        let onStart: (@Sendable () -> Void)?
         let completion: (Bool) -> Void
     }
 
@@ -99,8 +100,9 @@ final class SatelliteLink: @unchecked Sendable {
 
     private let port: UInt16
     /// Uplink audio: (speech channel, VAD channel, sample count), 16 kHz.
-    private let onAudio: (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void
-    private let onDisconnect: () -> Void
+    /// Set before start().
+    var onAudio: ((UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void)?
+    var onDisconnect: (() -> Void)?
     var onWake: ((Int) -> Void)?
 
     private let queue = DispatchQueue(
@@ -144,14 +146,8 @@ final class SatelliteLink: @unchecked Sendable {
         Int(Config.satelliteDownlinkSampleRate) / 50 * 2
     private let drainMargin = DispatchTimeInterval.milliseconds(150)
 
-    init(
-        port: UInt16,
-        onAudio: @escaping (UnsafePointer<Float>, UnsafePointer<Float>, Int) -> Void,
-        onDisconnect: @escaping () -> Void
-    ) {
+    init(port: UInt16) {
         self.port = port
-        self.onAudio = onAudio
-        self.onDisconnect = onDisconnect
     }
 
     func start() throws {
@@ -213,14 +209,19 @@ final class SatelliteLink: @unchecked Sendable {
 
     // MARK: - Public send surface
 
-    func enqueue(pcm: Data, completion: @escaping (Bool) -> Void) {
+    func enqueue(
+        pcm: Data,
+        onStart: (@Sendable () -> Void)? = nil,
+        completion: @escaping (Bool) -> Void
+    ) {
         queue.async {
             guard self.currentLink().fd >= 0 else {
                 Log.connection("Satellite not connected; dropping audio.")
                 completion(false)
                 return
             }
-            self.pendingBursts.append(Burst(pcm: pcm, completion: completion))
+            self.pendingBursts.append(
+                Burst(pcm: pcm, onStart: onStart, completion: completion))
             if !self.senderActive {
                 self.senderActive = true
                 self.runSender()
@@ -462,7 +463,7 @@ final class SatelliteLink: @unchecked Sendable {
         dropPending()
         clearMusicBacklog()
         Log.connection("Satellite disconnected: \(reason).")
-        onDisconnect()
+        onDisconnect?()
     }
 
     // MARK: - Receive path (queue-confined)
@@ -513,7 +514,9 @@ final class SatelliteLink: @unchecked Sendable {
 
     /// Payload is interleaved s16le [speech, vad] pairs.
     private func handleDualMic(_ payload: Data) {
-        let onAudio = self.onAudio
+        guard let onAudio else {
+            return
+        }
         let pairs = payload.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         let count = pairs.count / 2
         guard count > 0 else {
@@ -652,7 +655,7 @@ final class SatelliteLink: @unchecked Sendable {
         dropPending()
         clearMusicBacklog()
         Log.connection("Satellite write failed: \(reason).")
-        onDisconnect()
+        onDisconnect?()
     }
 
     // MARK: - TTS burst sender (queue-confined)
@@ -679,6 +682,7 @@ final class SatelliteLink: @unchecked Sendable {
             )
         }
         sendControl(.ttsStart)
+        burst.onStart?()
         sendBurstFrames(burst, frameIndex: 0, gen: gen, start: .now())
     }
 

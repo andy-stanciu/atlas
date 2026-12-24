@@ -72,13 +72,6 @@ extension VoiceAssistant {
         resetConversationTimeout()
     }
 
-    func handleWordReceived() {
-        guard lock.withLock({ conversationActive && state == .recording }) else {
-            return
-        }
-        resetConversationTimeout()
-    }
-
     func endConversation() {
         let didEnd = lock.withLock { () -> Bool in
             guard conversationActive else {
@@ -94,13 +87,8 @@ extension VoiceAssistant {
                 Message(role: "system", content: SystemPrompts.mainSystemPrompt)
             ]
 
-            generationTask?.cancel()
-            generationTask = nil
-            activeTurnID = nil
-            activeTurnText = nil
-            activeTurnSpeaker = nil
-            pendingMergedText = nil
-            currentPlaybackPurpose = nil
+            abandonTurns()
+            pendingInterruptionNote = nil
 
             return true
         }
@@ -140,27 +128,23 @@ extension VoiceAssistant {
         }
     }
 
+    /// Drops whatever turn is in flight and returns to listening (after an
+    /// error). Doesn't touch audio that's already playing.
     func transitionToListening() {
         lock.withLock {
+            abandonTurns()
             shouldEndConversationAfterSpeech = false
-            state = .listening
             recording = Data()
             speechFrames = 0
             silenceFrames = 0
-            queuedAudioBuffers = 0
-            generationTask?.cancel()
-            generationTask = nil
-            activeTurnID = nil
-            activeTurnText = nil
-            pendingMergedText = nil
-            currentPlaybackPurpose = nil
-            activeTurnSpeaker = nil
             clearPreRoll()
+            if state != .speaking {
+                state = .listening
+            }
         }
         if lock.withLock({ conversationActive }) {
             armConversationTimeoutIfNeeded()
         }
-        cancelRecognizerSession()
     }
 
     func isWakeGreeting(_ transcript: String) -> Bool {

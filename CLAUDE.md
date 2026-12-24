@@ -13,7 +13,8 @@ Guidance for working in the Atlas repo. Start with [README.md](README.md) for th
 
 | Component | Command | Notes |
 |---|---|---|
-| Client | `cd src/client && swift build` | No unit tests. |
+| Client | `cd src/client && swift build` | |
+| Client turn-taking | `cd src/client && ./test.sh` | Unit tests with fakes; seconds, no network. Add a scenario here when changing turn-taking. |
 | Client behavior | `cd src/client && swift run atlas --test` | Regression suite. Hits the **real LLM** on the desktop with a fake tool server; takes minutes; results in `logs/regression/`. |
 | Firmware | `cd src/satellite && esphome compile atlas-satellite.yaml` | Needs `secrets.yaml` (gitignored). Flashing (`esphome run`) is the user's call. |
 | Tool server | `cd src/tool-server && uv run python -c "import app; app.create_app()"` | No test suite. Importing loads the speaker model. |
@@ -34,7 +35,7 @@ Running the full system (`./start-atlas.sh`) takes over the satellite and speaks
 - **Prefix-stable prompts.** vLLM prefix caching is a big part of latency. Never put per-turn data (names, timestamps, reminder text) in the system prompt or earlier history. Per-turn instructions go in the trailing user message built in `ConversationEngine.respond`. Prompt text lives in `SystemPrompts.swift`. `Config.llmPrefixStabilityCheck` logs any request whose shared prefix shrank.
 - **Tool results** are JSON with `ok: true|false`. On failure, return `{"ok": false, "error": "<message the LLM can act on>"}` instead of raising; the system prompt tells the model to repair and retry from the error.
 - **User-facing times** are Pacific. Tools return a `speakable_time`; the model is told never to mention time zones.
-- **Concurrency in the client:** `VoiceAssistant` state is guarded by its `NSRecursiveLock`. Satellite I/O is confined to `SatelliteLink`'s serial queue; `NotificationCoordinator` and `STTClient` are actors. Generation work is tied to a turn UUID, so check `isCurrentTurn` before doing anything with side effects after an `await`.
+- **Concurrency in the client:** `VoiceAssistant` state is guarded by its `NSRecursiveLock`. Satellite I/O is confined to `SatelliteLink`'s serial queue; `NotificationCoordinator` and `STTClient` are actors. Turn work runs in an attempt (`TurnContext`, monotonically increasing ID) that can be superseded or put on hold. After an `await`, check `isCurrentTurn` before any side effect, or use `whenReleased`, which also waits out a hold; see the client README's turn-taking section.
 - **Firmware:** audio runs in FreeRTOS tasks with PSRAM rings and spinlocks. Avoid per-frame heap allocation (internal SRAM is shared with I2S DMA and lwIP). Keep sends bounded so a dead peer costs a reconnect, not a hang.
 - **Tunables** belong in `Config.swift` (client) or `config.py` (tool server), not inline.
 - **Runtime artifacts** are gitignored: `logs/`, `src/tool-server/data/`, `.env`, `secrets.yaml`, `.esphome/`.

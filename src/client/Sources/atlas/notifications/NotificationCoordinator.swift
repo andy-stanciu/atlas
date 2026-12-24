@@ -13,7 +13,7 @@ actor NotificationCoordinator {
             @escaping SpeechStarted
         ) async throws -> SpeechPlaybackOutcome
 
-    private let toolServer: ToolServerClient
+    private let toolServer: any SpeechQueueServing
     private let deliveryContext: DeliveryContext
     private let deliver: Deliver
     private let pollInterval: TimeInterval
@@ -25,7 +25,7 @@ actor NotificationCoordinator {
     private var currentReminderWasDeferred = false
 
     init(
-        toolServer: ToolServerClient,
+        toolServer: any SpeechQueueServing,
         pollInterval: TimeInterval,
         repeatInterval: TimeInterval,
         deliveryContext: @escaping DeliveryContext,

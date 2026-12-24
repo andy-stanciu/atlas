@@ -9,8 +9,8 @@ if CommandLine.arguments.contains("--test") {
     dispatchMain()
 } else {
     do {
-        let assistant = try VoiceAssistant()
-        try await assistant.start()
+        let runtime = AtlasRuntime()
+        try await runtime.start()
         while true {
             try await Task.sleep(nanoseconds: UInt64.max)
         }

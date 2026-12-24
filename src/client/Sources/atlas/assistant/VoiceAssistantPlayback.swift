@@ -1,87 +1,141 @@
 import Foundation
 import QuartzCore
 
+private enum ReleaseGate<T> {
+    case stale
+    case held
+    case passed(T)
+}
+
 extension VoiceAssistant {
 
-    func beginPlayback(
-        purpose: PlaybackPurpose
-    ) -> Bool {
-        var shouldCancelTimeout = false
+    // MARK: - Turn audio
 
-        let didBegin = lock.withLock { () -> Bool in
-            switch state {
-            case .recording:
-                return false
-
-            case .listening, .processing:
-                speakingStartedAt = CACurrentMediaTime()
-
-            case .speaking:
-                break
-            }
-
-            currentPlaybackPurpose = purpose
-            state = .speaking
-            speechFrames = 0
-            silenceFrames = 0
-            queuedAudioBuffers += 1
-            shouldCancelTimeout = conversationActive
-
-            return true
+    /// Synthesizes `text` and plays it for `turn`. Waits while the turn is on
+    /// hold; throws CancellationError once the turn is stale.
+    func speak(
+        _ text: String,
+        purpose: PlaybackPurpose,
+        turn: TurnContext,
+        onStart: (@Sendable () -> Void)? = nil
+    ) async throws {
+        let pcm = try await playback.synthesize(text) { [weak self] in
+            self?.isCurrentTurn(turn) ?? false
         }
-
-        if shouldCancelTimeout {
-            cancelConversationTimeout()
+        try await whenReleased(turn) {
+            startPlayback(pcm, purpose: purpose, turn: turn, onStart: onStart)
         }
-
-        return didBegin
     }
 
-    func beginScheduledSpeech() -> Bool {
-        var shouldCancelTimeout = false
-
-        let didBegin = lock.withLock { () -> Bool in
-            guard state == .listening else {
-                return false
-            }
-
-            guard queuedAudioBuffers == 0 else {
-                return false
-            }
-
-            state = .speaking
-            speechFrames = 0
-            silenceFrames = 0
-            queuedAudioBuffers = 1
-            speakingStartedAt = CACurrentMediaTime()
-
-            shouldCancelTimeout = conversationActive
-            return true
+    /// A filler never waits: it's dropped if the turn is on hold or has
+    /// already started responding.
+    func speakFiller(_ text: String, turn: TurnContext) async {
+        guard let pcm = try? await playback.synthesize(text, isCurrent: { [weak self] in
+            self?.isCurrentTurn(turn) ?? false
+        }) else {
+            return
         }
-        if shouldCancelTimeout {
-            cancelConversationTimeout()
-        }
-        return didBegin
-    }
-
-    func bufferFinished(
-        purpose: PlaybackPurpose
-    ) {
-        var shouldStartTimeout = false
-        var shouldEndConversation = false
-
         lock.withLock {
+            guard isCurrentTurn(turn), !turn.isHeld, !turn.utteranceStarted,
+                state == .processing
+            else {
+                return
+            }
+            startPlayback(pcm, purpose: .thinkingFiller, turn: turn, onStart: nil)
+        }
+    }
+
+    /// Runs `body` under the lock once `turn` is current and not on hold.
+    /// The check and `body` are atomic with respect to the audio handler,
+    /// so nothing plays or runs after new speech has put the turn on hold.
+    @discardableResult
+    func whenReleased<T>(
+        _ turn: TurnContext,
+        _ body: () throws -> T
+    ) async throws -> T {
+        while true {
+            await turn.waitUntilReleased()
+            try Task.checkCancellation()
+            let gate: ReleaseGate<T> = try lock.withLock {
+                guard isCurrentTurn(turn) else {
+                    return .stale
+                }
+                guard !turn.isHeld else {
+                    return .held
+                }
+                return .passed(try body())
+            }
+            switch gate {
+            case .stale:
+                throw CancellationError()
+            case .held:
+                continue
+            case .passed(let value):
+                return value
+            }
+        }
+    }
+
+    /// Atlas audibly starts responding to `turn` (first reply audio or a
+    /// tool cue). From here on, new speech interrupts instead of continuing
+    /// the user's turn. Call under the lock.
+    func markUtteranceStarted(_ turn: TurnContext) {
+        guard !turn.utteranceStarted else {
+            return
+        }
+        turn.utteranceStarted = true
+        if pendingTurn?.attempt === turn {
+            pendingTurn = nil
+        }
+        if turn.kind == .proactive {
+            speakingStartedAt = now()
+        }
+    }
+
+    /// Call under the lock, with the turn current and not on hold.
+    func startPlayback(
+        _ pcm: Data,
+        purpose: PlaybackPurpose,
+        turn: TurnContext,
+        onStart: (@Sendable () -> Void)?
+    ) {
+        guard state != .recording else {
+            return
+        }
+        if purpose != .thinkingFiller {
+            markUtteranceStarted(turn)
+            speakingTurn = turn
+        }
+        let wasSpeaking = state == .speaking
+        currentPlaybackPurpose = purpose
+        state = .speaking
+        if !wasSpeaking {
+            speechFrames = 0
+            silenceFrames = 0
+        }
+        queuedAudioBuffers += 1
+        let epoch = playbackEpoch
+        if conversationActive {
+            conversationTimeoutWorkItem?.cancel()
+            conversationTimeoutWorkItem = nil
+        }
+
+        satellite.enqueue(pcm: pcm, onStart: onStart) { [weak self] _ in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self?.bufferFinished(purpose: purpose, epoch: epoch)
+            }
+        }
+    }
+
+    func bufferFinished(purpose: PlaybackPurpose, epoch: Int) {
+        lock.withLock {
+            // Completions of buffers dropped by a flush are stale.
+            guard epoch == playbackEpoch else {
+                return
+            }
             queuedAudioBuffers = max(0, queuedAudioBuffers - 1)
 
             guard queuedAudioBuffers == 0 else {
-                return
-            }
-
-            if purpose == .thinkingFiller {
-                state = .processing
-                currentPlaybackPurpose = nil
-                speechFrames = 0
-                silenceFrames = 0
                 return
             }
 
@@ -91,26 +145,46 @@ extension VoiceAssistant {
                 return
             }
 
-            state = .listening
             speechFrames = 0
             silenceFrames = 0
 
-            if shouldEndConversationAfterSpeech {
-                shouldEndConversationAfterSpeech = false
-                shouldEndConversation = true
-            } else {
-                shouldStartTimeout = conversationActive
+            // The turn is still working (filler done, between sentences, or
+            // running tools): wait for it rather than reopening the mic.
+            if let turn = activeTurn, !turn.finished {
+                state = .processing
+                return
             }
+
+            speakingTurn = nil
+            enterListening()
         }
-        if shouldEndConversation {
+    }
+
+    /// Back to idle listening after a turn or playback ends normally.
+    /// Call under the lock.
+    func enterListening() {
+        state = .listening
+        speechFrames = 0
+        silenceFrames = 0
+        if shouldEndConversationAfterSpeech {
+            shouldEndConversationAfterSpeech = false
             lifecycleQueue.async { [weak self] in
                 self?.endConversation()
             }
-        } else if shouldStartTimeout {
+        } else if conversationActive {
             lifecycleQueue.async { [weak self] in
                 self?.resetConversationTimeout()
             }
         }
+    }
+
+    /// Drops everything queued on the satellite. Call under the lock.
+    func flushPlayback() {
+        playbackEpoch += 1
+        queuedAudioBuffers = 0
+        currentPlaybackPurpose = nil
+        speakingTurn = nil
+        satellite.interruptPlayback()
     }
 
     func nextThinkingFiller() -> String {
@@ -129,21 +203,83 @@ extension VoiceAssistant {
         }
     }
 
-    func playToolCue(
-        for toolName: String?,
-        turnID: UUID
-    ) async {
-        guard isCurrentTurn(turnID) else {
-            return
+    /// Plays the cue for a tool batch, if it has one. An audible cue counts
+    /// as Atlas responding. Waits while the turn is on hold (so no tool runs
+    /// while the user is still talking); throws once the turn is stale.
+    func playToolCue(for toolName: String?, turn: TurnContext) async throws {
+        try await whenReleased(turn) {
+            var played = false
+            if settings.verboseToolCalling, let toolName {
+                played =
+                    soundEffects.play(
+                        "tool_\(toolName)",
+                        volume: Config.speakingVolume
+                    ) || played
+            }
+            if settings.enableToolCallSfx {
+                played = soundEffects.play("tool_call") || played
+            }
+            if played {
+                markUtteranceStarted(turn)
+            }
         }
-        if Config.verboseToolCalling, let toolName {
-            soundEffects.play(
-                "tool_\(toolName)",
-                volume: Config.speakingVolume
-            )
+    }
+
+    // MARK: - Scheduled speech
+
+    /// Claims the speaker for a reminder or announcement. Returns the
+    /// playback epoch, or nil if Atlas is busy.
+    func beginScheduledSpeech() -> Int? {
+        let epoch = lock.withLock { () -> Int? in
+            guard state == .listening, queuedAudioBuffers == 0, pendingTurn == nil
+            else {
+                return nil
+            }
+            if let turn = activeTurn, !turn.finished {
+                return nil
+            }
+
+            state = .speaking
+            currentPlaybackPurpose = .scheduledSpeech
+            speechFrames = 0
+            silenceFrames = 0
+            queuedAudioBuffers = 1
+            speakingStartedAt = now()
+            return playbackEpoch
         }
-        if Config.enableToolCallSfx {
-            soundEffects.play("tool_call")
+        if epoch != nil {
+            cancelConversationTimeout()
+        }
+        return epoch
+    }
+
+    func speakScheduled(
+        _ text: String,
+        onStarted: @escaping @Sendable () async -> Void
+    ) async throws -> SpeechPlaybackOutcome {
+        let pcm = try await playback.synthesize(text)
+
+        guard let epoch = beginScheduledSpeech() else {
+            return .notStarted
+        }
+        await onStarted()
+
+        return await withCheckedContinuation { continuation in
+            let started = lock.withLock { () -> Bool in
+                guard epoch == playbackEpoch, state == .speaking else {
+                    return false
+                }
+                satellite.enqueue(pcm: pcm, onStart: nil) { [weak self] played in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self?.bufferFinished(purpose: .scheduledSpeech, epoch: epoch)
+                        continuation.resume(returning: played ? .completed : .interrupted)
+                    }
+                }
+                return true
+            }
+            if !started {
+                continuation.resume(returning: .interrupted)
+            }
         }
     }
 
@@ -170,7 +306,7 @@ extension VoiceAssistant {
                 guard !spokenText.isEmpty else {
                     return .failed
                 }
-                return try await self.playback.speakScheduled(
+                return try await self.speakScheduled(
                     spokenText,
                     onStarted: { [weak self] in
                         guard let self else {
@@ -210,11 +346,7 @@ extension VoiceAssistant {
 
     func scheduledSpeechDeliveryContext() -> Bool? {
         lock.withLock {
-            guard state == .listening else {
-                return nil
-            }
-
-            guard queuedAudioBuffers == 0 else {
+            guard state == .listening, queuedAudioBuffers == 0, pendingTurn == nil else {
                 return nil
             }
 
@@ -222,9 +354,10 @@ extension VoiceAssistant {
         }
     }
 
+    /// The user is talking, or Atlas hasn't answered them yet.
     func hasActiveUserTurn() -> Bool {
         lock.withLock {
-            state == .recording || state == .processing
+            state == .recording || pendingTurn != nil
         }
     }
 }

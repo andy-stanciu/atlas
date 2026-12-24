@@ -4,42 +4,26 @@ extension VoiceAssistant {
 
     func updateSatelliteListening() {
         let on = lock.withLock { conversationActive || state != .listening }
-        satellite?.setListening(on)
+        satellite.setListening(on)
     }
 
     func armWake(replayFrames: Int) {
         let started = lock.withLock { () -> Bool in
-            guard state == .listening, !conversationActive else {
+            guard state == .listening, !conversationActive, pendingTurn == nil else {
                 return false
             }
             wakeReplayFrames = replayFrames
             wakeLatched = true
-            recording = Data()
-            speechFrames = 0
-            silenceFrames = 0
-            processingTurnIsLive = false
             clearPreRoll()
-            state = .recording
+            startRecordingSegment(preRoll: Data())
             return true
         }
         guard started else {
-            satellite?.resync()
+            satellite.resync()
             return
         }
         Log.blank()
         Log.system("Wake word detected. Listening...", terminator: "")
-        beginRecognizerSession(preRoll: Data())
-    }
-
-    func clearWakeLatch() {
-        lock.withLock { wakeLatched = false }
-    }
-
-    func takeWakeLatch() -> Bool {
-        lock.withLock {
-            defer { wakeLatched = false }
-            return wakeLatched
-        }
     }
 
     func firstTurnText(_ transcript: String) -> String {

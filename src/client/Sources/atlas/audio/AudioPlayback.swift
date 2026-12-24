@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import QuartzCore
 
@@ -10,118 +9,47 @@ enum SpeechPlaybackOutcome: Equatable {
 }
 
 enum PlaybackPurpose: Equatable {
+    /// "One sec…" while the reply generates. Doesn't count as responding.
     case thinkingFiller
-    case assistantReply
+    /// Atlas's reply to the user.
+    case response
+    /// A turn Atlas started on its own (e.g. asking a new speaker's name).
+    case proactive
+    /// A reminder or announcement.
     case scheduledSpeech
+
+    /// Atlas started talking unprompted, so a short grace period protects it
+    /// from being cut off by noise (or by the tail of the user's last words).
+    var hasInterruptGracePeriod: Bool {
+        self == .proactive || self == .scheduledSpeech
+    }
 }
 
+/// Synthesizes sentences on the TTS server. Synthesis is serialized on
+/// `queue`, and skipped for sentences whose turn went stale while waiting.
 final class AudioPlayback: @unchecked Sendable {
-    private let satellite: SatelliteLink
-    private let tts: TTSClient
+    private let tts: any SpeechSynthesizing
     private let queue: DispatchQueue
 
-    private let beginSpeaking: (PlaybackPurpose) -> Bool
-    private let finishSpeaking: (PlaybackPurpose) -> Void
-    private let beginScheduledSpeech: () -> Bool
-
-    init(
-        satellite: SatelliteLink,
-        tts: TTSClient,
-        queue: DispatchQueue,
-        beginSpeaking: @escaping (PlaybackPurpose) -> Bool,
-        finishSpeaking: @escaping (PlaybackPurpose) -> Void,
-        beginScheduledSpeech: @escaping () -> Bool
-    ) {
-        self.satellite = satellite
+    init(tts: any SpeechSynthesizing, queue: DispatchQueue) {
         self.tts = tts
         self.queue = queue
-        self.beginSpeaking = beginSpeaking
-        self.finishSpeaking = finishSpeaking
-        self.beginScheduledSpeech = beginScheduledSpeech
     }
 
-    func queueThinkingFiller(
+    /// Returns 24 kHz s16le PCM scaled to the speaking volume. Throws
+    /// CancellationError if `isCurrent` turns false before synthesis starts.
+    func synthesize(
         _ text: String,
-        for turnID: UUID,
-        isCurrentTurn: @escaping @Sendable (UUID) -> Bool
-    ) async throws {
-        try await queueSpeech(
-            text,
-            purpose: .thinkingFiller,
-            turnID: turnID,
-            isCurrentTurn: isCurrentTurn
-        )
-    }
-
-    func queueAssistantReply(
-        _ text: String,
-        for turnID: UUID,
-        isCurrentTurn: @escaping @Sendable (UUID) -> Bool
-    ) async throws {
-        try await queueSpeech(
-            text,
-            purpose: .assistantReply,
-            turnID: turnID,
-            isCurrentTurn: isCurrentTurn
-        )
-    }
-
-    func speakScheduled(
-        _ text: String,
-        onStarted: @escaping @Sendable () async -> Void
-    ) async throws -> SpeechPlaybackOutcome {
-        let pcm = try await synthesize(text)
-
-        return await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: .notStarted)
-                    return
-                }
-                self.playScheduledPCM(
-                    pcm,
-                    continuation: continuation,
-                    onStarted: onStarted
-                )
-            }
-        }
-    }
-
-    private func queueSpeech(
-        _ text: String,
-        purpose: PlaybackPurpose,
-        turnID: UUID,
-        isCurrentTurn: @escaping @Sendable (UUID) -> Bool
-    ) async throws {
-        let pcm = try await synthesize(text)
-
-        guard isCurrentTurn(turnID) else {
-            return
-        }
-
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, isCurrentTurn(turnID) else {
-                    continuation.resume()
-                    return
-                }
-                self.queuePCM(
-                    pcm,
-                    purpose: purpose,
-                    turnID: turnID,
-                    isCurrentTurn: isCurrentTurn
-                )
-                continuation.resume()
-            }
-        }
-    }
-
-    /// Synthesizes one sentence on the desktop TTS server, returning 24 kHz s16le PCM.
-    private func synthesize(_ text: String) async throws -> Data {
+        isCurrent: @escaping @Sendable () -> Bool = { true }
+    ) async throws -> Data {
         try Task.checkCancellation()
 
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [tts] in
+                guard isCurrent() else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 do {
                     let startedAt = CACurrentMediaTime()
                     let pcm = try tts.synthesize(text: text)
@@ -132,7 +60,7 @@ final class AudioPlayback: @unchecked Sendable {
                             + "\(String(format: "%.3f", elapsed)) s"
                     )
 
-                    continuation.resume(returning: pcm)
+                    continuation.resume(returning: Self.scalePCM(pcm))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -140,61 +68,9 @@ final class AudioPlayback: @unchecked Sendable {
         }
     }
 
-    private func queuePCM(
-        _ pcm: Data,
-        purpose: PlaybackPurpose,
-        turnID: UUID,
-        isCurrentTurn: @escaping @Sendable (UUID) -> Bool
-    ) {
-        let output = scalePCM(pcm)
-
-        guard isCurrentTurn(turnID) else {
-            return
-        }
-
-        guard beginSpeaking(purpose) else {
-            return
-        }
-
-        satellite.enqueue(pcm: output) { [weak self] _ in
-            DispatchQueue.global(
-                qos: .userInitiated
-            ).async {
-                self?.finishSpeaking(purpose)
-            }
-        }
-    }
-
-    private func playScheduledPCM(
-        _ pcm: Data,
-        continuation: CheckedContinuation<SpeechPlaybackOutcome, Never>,
-        onStarted: @escaping @Sendable () async -> Void
-    ) {
-        let output = scalePCM(pcm)
-
-        guard beginScheduledSpeech() else {
-            continuation.resume(returning: .notStarted)
-            return
-        }
-
-        Task { [weak self] in
-            await onStarted()
-            self?.satellite.enqueue(pcm: output) { played in
-                DispatchQueue.global(
-                    qos: .userInitiated
-                ).async {
-                    self?.finishSpeaking(.scheduledSpeech)
-                    continuation.resume(
-                        returning: played ? .completed : .interrupted
-                    )
-                }
-            }
-        }
-    }
-
     /// Applies speakingVolume to 24 kHz s16le PCM from the TTS server.
     /// The server sends native-rate audio, so no resampling is needed.
-    private func scalePCM(_ pcm: Data) -> Data {
+    private static func scalePCM(_ pcm: Data) -> Data {
         var output = Data(capacity: pcm.count)
         pcm.withUnsafeBytes { raw in
             let samples = raw.bindMemory(to: Int16.self)

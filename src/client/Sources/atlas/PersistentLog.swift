@@ -8,8 +8,11 @@ enum PersistentLog {
 
     private static let lock = NSLock()
 
+    /// Tests turn this off before anything is logged.
+    static var isEnabled = true
+
     private static let session: (url: URL, transcriptHandle: FileHandle?)? = {
-        guard Config.persistentLogMode else { return nil }
+        guard Config.persistentLogMode, isEnabled else { return nil }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd'T'HH-mm-ss"
         let url = URL(fileURLWithPath: Config.logRootPath)
@@ -105,6 +108,13 @@ enum PersistentLog {
         guard let handle = beginTurn() else { return }
         saveSpeech(handle, input: input, transcript: transcript)
         try? "[\(reason)]".write(
+            to: path(handle, "response.txt"), atomically: true, encoding: .utf8)
+    }
+
+    /// A one-line response record for a turn that didn't produce a normal
+    /// reply (voided, interrupted).
+    static func saveNote(_ handle: TurnHandle, _ note: String) {
+        try? "[\(note)]".write(
             to: path(handle, "response.txt"), atomically: true, encoding: .utf8)
     }
 

@@ -2,12 +2,12 @@ import AVFoundation
 import Foundation
 
 final class SoundEffects {
-    private let satellite: SatelliteLink
+    private let satellite: any SatelliteOutput
     private var cache: [String: Data] = [:]
     private let lock = NSLock()
     private var missing: Set<String> = []
 
-    init(satellite: SatelliteLink) {
+    init(satellite: any SatelliteOutput) {
         self.satellite = satellite
         for name in [
             "startup", "shutdown", "tool_call", "reminder", "announcement",
@@ -16,40 +16,36 @@ final class SoundEffects {
                 cache["\(name).mp3"] = pcm
             } else {
                 Log.system("[sound effect missing] \(name).mp3")
-                missing.insert("\(name).mp3")
+                missing.insert(name)
             }
         }
     }
 
     /// Plays a sound effect, decoding and caching it on first use.
     /// Tries "<name>.mp3" first, then "<name>.wav". Returns false if
-    /// neither exists, so callers can fall back to a generic cue.
+    /// neither exists (nothing plays).
     @discardableResult
-    func play(
-        _ name: String,
-        fileExtension: String = "mp3",
-        volume: Float = Config.sfxVolume
-    ) -> Bool {
+    func play(_ name: String, volume: Float) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let pcm = cache["\(name).mp3"] ?? cache["\(name).wav"] {
-            satellite.enqueue(pcm: pcm) { _ in }
+            satellite.enqueue(pcm: pcm, onStart: nil) { _ in }
             return true
         }
-        let pcm =
-            decode(name, fileExtension: fileExtension, volume: volume)
-            ?? (fileExtension == "mp3"
-                ? decode(name, fileExtension: "wav", volume: volume)
-                : nil)
+        if missing.contains(name) {
+            return false
+        }
+        let found =
+            decode(name, fileExtension: "mp3", volume: volume).map { ("mp3", $0) }
+            ?? decode(name, fileExtension: "wav", volume: volume).map { ("wav", $0) }
 
-        guard let pcm else {
-            if missing.insert("\(name).\(fileExtension)").inserted {
-                Log.system("[sound effect missing] \(name)")
-            }
+        guard let (fileExtension, pcm) = found else {
+            missing.insert(name)
+            Log.system("[sound effect missing] \(name)")
             return false
         }
         cache["\(name).\(fileExtension)"] = pcm
-        satellite.enqueue(pcm: pcm) { _ in }
+        satellite.enqueue(pcm: pcm, onStart: nil) { _ in }
         return true
     }
 

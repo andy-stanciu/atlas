@@ -3,36 +3,33 @@ import QuartzCore
 
 extension VoiceAssistant {
     struct StreamedTurnResult {
-        let reply: String
-        let toolCalls: [ToolCall]
-        let toolResults: [String]
+        let result: ConversationResult
+        /// At least one sentence was spoken while streaming.
+        let printedAnyText: Bool
     }
 
+    /// Runs the LLM/tool loop for `turn`, speaking sentences as they complete.
+    /// History is not touched here; the caller commits.
     func streamLLM(
         _ userText: String,
-        turnID: UUID,
+        turn: TurnContext,
         speakerInstruction: String? = nil,
         trailingInstructions: [String] = [],
-        persistAssistantReply: Bool = true,
-        onSentence: @escaping (String) async throws -> Void
+        purpose: PlaybackPurpose
     ) async throws -> StreamedTurnResult {
         let activeReminder = await notificationCoordinator?
             .acknowledgementEligibleReminderSnapshot()
 
-        let snapshot = lock.withLock { history }
+        let snapshot = lock.withLock { history } + turn.attemptInput.carriedIn
 
         let accumulator = SentenceAccumulator()
 
-        // Sentences flush to speech as they complete, in order, without
-        // blocking the LLM stream on TTS synthesis.
-        var sentenceChain: Task<Void, Never> = Task {}
-        func enqueueSentence(_ sentence: String) {
-            let previous = sentenceChain
-            sentenceChain = Task {
-                await previous.value
-                try? await onSentence(sentence)
-            }
-        }
+        // Sentences flush to speech in order as they complete, without
+        // blocking the LLM stream on TTS synthesis. The speaker is a child
+        // task, so cancelling the turn stops it too.
+        let (sentences, sink) = AsyncStream.makeStream(of: (String, Int).self)
+        defer { sink.finish() }
+        async let printedAnyText = speakSentences(sentences, turn: turn, purpose: purpose)
 
         let tools = try await toolsForTurn()
         let engine = ConversationEngine(
@@ -40,21 +37,22 @@ extension VoiceAssistant {
             toolServer: toolServer,
             preloadedTools: tools,
             onToolBatch: { [weak self] calls in
-                guard let self else {
-                    return
-                }
                 // A pass that calls tools: drop any unflushed preamble
                 // fragment so it never prepends the final answer.
                 accumulator.discardPending()
-                await self.playToolCue(
-                    for: calls.first?.function.name,
-                    turnID: turnID
-                )
+                turn.markToolRound()
+                guard let self else {
+                    throw CancellationError()
+                }
+                try await self.playToolCue(for: calls.first?.function.name, turn: turn)
             },
             onTextDelta: { delta in
                 for sentence in accumulator.append(delta) {
-                    enqueueSentence(sentence)
+                    sink.yield((sentence, turn.noteYield()))
                 }
+            },
+            onMessage: { message in
+                turn.recordProgress(message)
             }
         )
 
@@ -78,8 +76,8 @@ extension VoiceAssistant {
             LLMPrefixStability.reset()
         }
 
-        try Task.checkCancellation()
-
+        // address_reminder already ran, so record its outcome even if the
+        // turn is later voided (a re-attempt carries the call forward).
         if let status = addressReminderStatus(result) {
             switch status {
             case "acknowledged":
@@ -92,39 +90,52 @@ extension VoiceAssistant {
         }
 
         if let remaining = accumulator.finish() {
-            enqueueSentence(remaining)
+            sink.yield((remaining, turn.noteYield()))
         }
+        sink.finish()
+        let printed = await printedAnyText
 
         try Task.checkCancellation()
-
-        await sentenceChain.value
-
-        try Task.checkCancellation()
-
-        lock.withLock {
-            guard isCurrentTurn(turnID) else {
-                return
-            }
-
-            var updated = result.finalMessages
-            if !persistAssistantReply, updated.last?.role == "assistant" {
-                updated.removeLast()
-            }
-            history = updated
-
-            if history.count > Config.maxHistoryMessages + 1 {
-                history.removeSubrange(
-                    1..<(history.count - Config.historyTrimTarget)
-                )
-                LLMPrefixStability.reset()
-            }
+        guard isCurrentTurn(turn) else {
+            throw CancellationError()
         }
 
-        return StreamedTurnResult(
-            reply: result.reply,
-            toolCalls: result.toolCalls,
-            toolResults: result.toolResults
-        )
+        return StreamedTurnResult(result: result, printedAnyText: printed)
+    }
+
+    private func speakSentences(
+        _ sentences: AsyncStream<(String, Int)>,
+        turn: TurnContext,
+        purpose: PlaybackPurpose
+    ) async -> Bool {
+        var printedAnyText = false
+        for await (sentence, yieldIndex) in sentences {
+            guard !Task.isCancelled, isCurrentTurn(turn) else {
+                break
+            }
+            guard
+                let speakable = ReplyPostProcessor.process(
+                    sentence, hasPriorSentence: printedAnyText)
+            else {
+                continue
+            }
+
+            Log.transcript(
+                (printedAnyText ? " " : "Atlas: ") + speakable,
+                terminator: ""
+            )
+            printedAnyText = true
+
+            let index = turn.addSentence(speakable, yieldIndex: yieldIndex)
+            do {
+                try await speak(speakable, purpose: purpose, turn: turn) {
+                    turn.markSentenceStarted(index)
+                }
+            } catch {
+                break
+            }
+        }
+        return printedAnyText
     }
 
     private func addressReminderStatus(_ result: ConversationResult) -> String? {

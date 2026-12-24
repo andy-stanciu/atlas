@@ -90,7 +90,7 @@ A few details that shape the behavior:
 
 - **Wake gating happens on the device.** The satellite sends nothing upstream until it hears "hey atlas" or the client holds the uplink open (`CTRL_LISTEN`), which the client does for as long as a conversation is active.
 - **Two mic channels.** The XVF3800 provides a "comms" channel and an "ASR" channel. Each uplink frame carries both: one is sent to STT and recorded; the other drives the client's energy-based voice-activity detection and barge-in. The channel assignment is set by `MIC_STT_CHANNEL`/`MIC_VAD_CHANNEL` in the firmware (STT currently uses the ASR channel).
-- **Turn-taking.** The client runs a small state machine (`listening → recording → processing → speaking`). Speech during `speaking` (after a 1 s grace period) interrupts playback and starts a new turn.
+- **Turn-taking.** The client runs a small state machine (`listening → recording → processing → speaking`). If you keep talking before Atlas starts answering, your words join the same turn and the half-finished answer is thrown away. Once Atlas has started answering (reply audio or a tool cue), speaking interrupts it right away and starts a new turn. Reminders, announcements, and questions Atlas asks on its own get a 1 s grace period first. Details are in the [client README](src/client/README.md#turn-taking).
 - **Prompt layout for prefix caching.** The system prompt and conversation history stay byte-stable between requests. Per-turn instructions (speaker name, active reminder, closing) ride in a trailing user message, so vLLM's prefix cache keeps prefill fast.
 - **Scheduled speech.** The tool server's scheduler queues due reminders and announcements; the client polls `/speech/next` every 2 s and speaks them when Atlas is idle.
 

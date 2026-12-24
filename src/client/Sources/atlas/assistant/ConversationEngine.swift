@@ -51,8 +51,9 @@ final class ConversationEngine: @unchecked Sendable {
     private let maxSteps: Int
     private let systemPrompt: String
     private let normalize: (String) -> String
-    private let onToolBatch: @Sendable ([ToolCall]) async -> Void
+    private let onToolBatch: @Sendable ([ToolCall]) async throws -> Void
     private let onTextDelta: (String) -> Void
+    private let onMessage: (Message) -> Void
 
     init(
         llm: any LLMServing,
@@ -84,8 +85,9 @@ final class ConversationEngine: @unchecked Sendable {
                     in: .whitespacesAndNewlines
                 )
         },
-        onToolBatch: @escaping @Sendable ([ToolCall]) async -> Void = { _ in },
-        onTextDelta: @escaping (String) -> Void = { _ in }
+        onToolBatch: @escaping @Sendable ([ToolCall]) async throws -> Void = { _ in },
+        onTextDelta: @escaping (String) -> Void = { _ in },
+        onMessage: @escaping (Message) -> Void = { _ in }
     ) {
         self.llm = llm
         self.toolServer = toolServer
@@ -95,6 +97,7 @@ final class ConversationEngine: @unchecked Sendable {
         self.normalize = normalize
         self.onToolBatch = onToolBatch
         self.onTextDelta = onTextDelta
+        self.onMessage = onMessage
     }
 
     func respond(
@@ -126,6 +129,7 @@ final class ConversationEngine: @unchecked Sendable {
         let userMessage = Message(role: "user", content: userText)
         messages.append(userMessage)
         durableMessages.append(userMessage)
+        onMessage(userMessage)
 
         if !boundary.isEmpty {
             messages.append(
@@ -180,6 +184,7 @@ final class ConversationEngine: @unchecked Sendable {
             )
             messages.append(assistantHistoryMessage)
             durableMessages.append(assistantHistoryMessage)
+            onMessage(assistantHistoryMessage)
 
             if !calls.isEmpty {
                 Log.toolLoop("step \(step + 1)")
@@ -189,7 +194,8 @@ final class ConversationEngine: @unchecked Sendable {
                             describing: calls.map(\.function.name)
                         )
                 )
-                await onToolBatch(calls)
+                // May wait (the turn is on hold) or throw (it was superseded).
+                try await onToolBatch(calls)
                 for call in calls {
                     try Task.checkCancellation()
                     attemptedToolNames.append(call.function.name)
@@ -203,6 +209,13 @@ final class ConversationEngine: @unchecked Sendable {
                     } catch {
                         result = Self.toolFailureResult(call, error)
                     }
+                    // The tool ran; report it even if the turn was cancelled
+                    // meanwhile, so its effect isn't lost from the record.
+                    let toolHistoryMessage = Message(
+                        role: "tool",
+                        content: result
+                    )
+                    onMessage(toolHistoryMessage)
                     try Task.checkCancellation()
                     toolResults.append(result)
                     Log.toolResult(call.function.name, result)
@@ -212,10 +225,6 @@ final class ConversationEngine: @unchecked Sendable {
                     if call.function.name == reminderAddressTool {
                         reminderAddressed = true
                     }
-                    let toolHistoryMessage = Message(
-                        role: "tool",
-                        content: result
-                    )
                     messages.append(toolHistoryMessage)
                     durableMessages.append(toolHistoryMessage)
                 }
@@ -238,6 +247,7 @@ final class ConversationEngine: @unchecked Sendable {
                 )
                 messages.append(retryMessage)
                 durableMessages.append(retryMessage)
+                onMessage(retryMessage)
                 continue
             }
 
