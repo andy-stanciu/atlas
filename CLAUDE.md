@@ -15,9 +15,10 @@ Guidance for working in the Atlas repo. Start with [README.md](README.md) for th
 |---|---|---|
 | Client | `cd src/client && swift build` | |
 | Client turn-taking | `cd src/client && ./test.sh` | Unit tests with fakes; seconds, no network. Add a scenario here when changing turn-taking. |
-| Client behavior | `cd src/client && swift run atlas --test` | Regression suite. Hits the **real LLM** on the desktop with a fake tool server; takes minutes; results in `logs/regression/`. |
+| Client behavior | `cd src/client && swift run atlas --test` | Regression suite. Hits the **real LLM** on the desktop with a fake tool server; takes minutes; results in `logs/regression/`. `--test Names` runs only the cases whose name contains "Names". |
 | Firmware | `cd src/satellite && esphome compile atlas-satellite.yaml` | Needs `secrets.yaml` (gitignored). Flashing (`esphome run`) is the user's call. |
-| Tool server | `cd src/tool-server && uv run python -c "import app; app.create_app()"` | No test suite. Importing loads the speaker model. |
+| Tool server | `cd src/tool-server && uv run python -c "import app; app.create_app()"` | Importing loads the speaker model. |
+| Speaker ID | `cd src/tool-server && uv run python -m unittest discover tests` | Voices, profiles and name tools with synthetic voices; no model. To try thresholds on real audio, run `speaker_replay.py ../../logs`. |
 
 Running the full system (`./start-atlas.sh`) takes over the satellite and speaks out loud. Ask before doing it.
 
@@ -32,7 +33,7 @@ Running the full system (`./start-atlas.sh`) takes over the satellite and speaks
 
 ## Conventions and gotchas
 
-- **Prefix-stable prompts.** vLLM prefix caching is a big part of latency. Never put per-turn data (names, timestamps, reminder text) in the system prompt or earlier history. Per-turn instructions go in the trailing user message built in `ConversationEngine.respond`. Prompt text lives in `SystemPrompts.swift`. `Config.llmPrefixStabilityCheck` logs any request whose shared prefix shrank.
+- **Prefix-stable prompts.** vLLM prefix caching is a big part of latency. Never put per-turn data (names, timestamps, reminder text) in the system prompt or earlier history. Per-turn instructions go in the trailing user message built in `ConversationEngine.respond`; who is speaking goes in the synthetic `identify_speaker` result next to it. Prompt text lives in `SystemPrompts.swift`. `Config.llmPrefixStabilityCheck` logs any request whose shared prefix shrank.
 - **Tool results** are JSON with `ok: true|false`. On failure, return `{"ok": false, "error": "<message the LLM can act on>"}` instead of raising; the system prompt tells the model to repair and retry from the error.
 - **User-facing times** are Pacific. Tools return a `speakable_time`; the model is told never to mention time zones.
 - **Concurrency in the client:** `VoiceAssistant` state is guarded by its `NSRecursiveLock`. Satellite I/O is confined to `SatelliteLink`'s serial queue; `NotificationCoordinator` and `STTClient` are actors. Turn work runs in an attempt (`TurnContext`, monotonically increasing ID) that can be superseded or put on hold. After an `await`, check `isCurrentTurn` before any side effect, or use `whenReleased`, which also waits out a hold; see the client README's turn-taking section.

@@ -137,18 +137,11 @@
     "type": "function",
     "function": {
       "name": "address_reminder",
-      "description": "Report whether the user is done with the reminder that is currently awaiting acknowledgement. Set acknowledged to true only if the user's message indicates they completed, dismissed, or cancelled the reminder; otherwise set it to false.",
+      "description": "Turn off the reminder that is repeating now. Call this when the user says they did it, or that they do not want it any more.",
       "parameters": {
         "type": "object",
-        "required": [
-          "acknowledged"
-        ],
-        "properties": {
-          "acknowledged": {
-            "type": "boolean",
-            "description": "True if the user is done with the reminder, false if they are not yet done or want it repeated."
-          }
-        }
+        "required": [],
+        "properties": {}
       }
     }
   },
@@ -345,6 +338,37 @@
       "description": "Report the song currently playing. Use when the user asks what song is playing.",
       "parameters": {
         "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "set_user_name",
+      "description": "Save or correct the speaker's own name. Always call this when the speaker says what their own name is or what to call them. Never use it for anyone else's name.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The speaker's own name, for example Sam."
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "forget_user_name",
+      "description": "Forget the speaker's saved name. Call this only when they ask you to forget or stop using their name.",
+      "parameters": {
+        "type": "object",
+        "required": [],
         "properties": {}
       }
     }

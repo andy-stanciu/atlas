@@ -68,7 +68,10 @@ flowchart TB
 | `repository.py`, `models.py`, `db.py` | SQLAlchemy models and all database access (SQLite, WAL mode). |
 | `lights.py` | Room lights. **Currently an in-memory stub**: state is a dict of five rooms and resets on restart. |
 | `music.py` | Spotify playback through the go-librespot HTTP API. |
-| `speaker_service.py` | SpeechBrain ECAPA embeddings; identify, enroll, reinforce, promote. |
+| `speaker_voices.py` | Splits a conversation's audio into speech windows and sorts them into voices. |
+| `speaker_service.py` | Matches voices to profiles, runs the name tools, learns when a conversation ends. |
+| `speaker_replay.py` | Replays logged conversations to compare thresholds, mic channels and models. |
+| `tests/` | Speaker and name-tool tests with synthetic voices. |
 
 ## HTTP API
 
@@ -76,14 +79,14 @@ flowchart TB
 |---|---|
 | `GET /health` | `{"ok": true}` |
 | `GET /tools` | `{"tools": [...]}` from `tools.json` |
-| `POST /tools/call` | `{"name", "arguments"}` → the tool's JSON result (always HTTP 200; failures are `ok: false`) |
+| `POST /tools/call` | `{"name", "arguments", "speaker_session"?}` → the tool's JSON result (always HTTP 200; failures are `ok: false`) |
 | `GET /speech/next` | The active speech item, or else the oldest queued one (marked active), or `null` |
 | `POST /speech/announcement/<id>/delivered` | Mark an announcement delivered |
 | `GET /speaker/profiles` | List speaker profiles |
-| `POST /speaker/identify` | multipart `audio` (WAV) → `status` `known`/`uncertain`/`unknown`, `profile_id`, `display_name`, `similarity`, `duration_seconds`, `anonymous` |
-| `POST /speaker/enroll` | multipart `audio` (one or more) + `name`, or `anonymous=true` |
-| `POST /speaker/<id>/reinforce` | multipart `audio` → `accepted`, `reason`, `ask_identification` |
-| `POST /speaker/<id>/promote` | form `name`: rename an anonymous profile |
+| `POST /speaker/profiles/<id>/asked` | Record that this voice was asked for a name |
+| `POST /speaker/sessions/<id>/segments/<n>/audio` | Append raw 16 kHz s16le mono audio to a segment |
+| `POST /speaker/sessions/<id>/identify` | `{"segments": [n, …]}` → `speakers` (`label`, `name`, `confidence`, `profile_id`), `ask_name_profile_id`, `debug` |
+| `POST /speaker/sessions/<id>/end` | Learn from the conversation; returns what was done |
 
 ## Tools
 
@@ -93,7 +96,7 @@ flowchart TB
 | `set_light`, `get_light_status` | `room` ∈ kitchen, living_room, office, bathroom, bedroom (aliases: "living room", "lounge", "study"). |
 | `schedule_reminder` | `text` + (`in_minutes` \| `time` [+ `date`]) [+ `repeat`]. |
 | `list_reminders`, `cancel_reminder` | By `reminder_id`. |
-| `address_reminder` | `acknowledged: bool` for the reminder currently being spoken. |
+| `address_reminder` | none; turns off the reminder that's repeating now. |
 | `schedule_sequence` | `actions[]` of `light` / `announcement` / `reminder`, same timing arguments as reminders. |
 | `list_sequences`, `cancel_sequence` | By `sequence_id`. |
 | `music_play` | Free-text `query` (or a `spotify:` URI); searches tracks, albums and playlists. |
@@ -114,7 +117,7 @@ stateDiagram-v2
     state "Reminder" as R {
         [*] --> scheduled
         scheduled --> active: due (scheduler)
-        active --> acknowledged: address_reminder(true)
+        active --> acknowledged: address_reminder
         active --> scheduled: acknowledged / missed, if recurring
         scheduled --> cancelled: cancel_reminder
     }
@@ -128,14 +131,25 @@ stateDiagram-v2
 
 ## Speaker identification
 
-Clips are resampled to 16 kHz mono and embedded with `speechbrain/spkrec-ecapa-voxceleb`. A clip is compared with every stored sample (cosine similarity); the best match decides:
+Short clips are enough to notice that the voice changed, but too noisy to say whose it is. So the two jobs use different audio (`speechbrain/spkrec-ecapa-voxceleb` embeddings, cosine similarity):
 
-| Best similarity | Result |
-|---|---|
-| < 0.35 | `unknown` |
-| 0.35 – 0.50 | `uncertain` |
-| ≥ 0.50 | `known` |
+1. **Windows → voices.** Speech is cut into 2 s windows every second as it streams in. Each window is compared with the *non-overlapping* windows of the voices heard so far, since a window straddling a speaker change resembles both people. A new voice needs two windows that match each other and nobody else. Anything shorter than a window stays with the current speaker unless it's clearly someone else.
+2. **Voices → profiles.** All of a voice's speech in the conversation (up to 10 s) is pooled (short clips too, until there are 2 s of clean speech) and compared with the average of each profile's samples: **confident** ≥ 0.50 and clearly ahead of the next person, **tentative** ≥ 0.35, otherwise **unknown**.
 
-- **Clip lengths:** identify needs ≥ 1.5 s of audio; enroll and reinforce need ≥ 3 s.
-- **Reinforce** adds a sample when its best similarity to the profile is ≥ 0.60 and < 0.90 (above 0.90 it's redundant). Profiles keep at most 10 samples; when full, the most redundant sample is replaced.
-- **Anonymous profiles** set `ask_identification` on every third accepted sample. Anonymous profiles not updated for 24 h are deleted (checked daily).
+**Learning** happens once, when the conversation ends. A voice needs at least 4 s of clean speech and has to sound like one person throughout (`min_coherence`). Tentative matches teach nothing. Unknown voices become anonymous profiles. Profiles keep at most 10 samples; when full, the most redundant is replaced.
+
+**Names**
+- `name` is null for anonymous profiles, and names can repeat. Two Andys in one turn are labelled "Andy #1" and "Andy #2", fixed for the conversation.
+- `set_user_name` returns `named`, `renamed`, `already_named` or `linked_to_existing` (another profile has that name and the voice fits it). It changes nothing on `speaker_unclear` (weak match) or `multiple_speakers`; the error tells the LLM what to ask.
+- `forget_user_name` makes the profile anonymous but keeps the voice.
+- A voice is familiar after two earlier conversations. It's asked once (`name_asked`), and only when it's the only one talking.
+- Anonymous profiles that were never asked are deleted after 24 h without use. Asked ones are kept, so a "no" is remembered.
+- Same-name profiles that match confidently are merged when a conversation ends.
+
+**Tuning:** thresholds are in `SpeakerSettings` (`config.py`). `speaker_replay.py` runs logged conversations through the whole pipeline with an empty temporary database:
+
+```bash
+uv run python speaker_replay.py ../../logs --quiet --set confident=0.45
+uv run python speaker_replay.py ../../logs --channel vad --labels labels.csv
+```
+

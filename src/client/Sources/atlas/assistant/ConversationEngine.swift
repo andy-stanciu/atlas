@@ -17,7 +17,6 @@ enum ConversationEngineError: LocalizedError, Equatable {
         expected: Set<String>,
         observed: Set<String>
     )
-    case reminderAcknowledgementNotInvoked
 
     var errorDescription: String? {
         switch self {
@@ -33,20 +32,14 @@ enum ConversationEngineError: LocalizedError, Equatable {
                 \(observed.sorted()).
                 """
 
-        case .reminderAcknowledgementNotInvoked:
-            return """
-                The tool loop exhausted its steps without an address_reminder \
-                call while a reminder was active.
-                """
         }
     }
 }
 
-private let reminderAddressTool = "address_reminder"
-
 final class ConversationEngine: @unchecked Sendable {
     private let llm: any LLMServing
     private let toolServer: any ToolServing
+    private let speakerSession: String?
     private let preloadedTools: [ToolDefinition]?
     private let maxSteps: Int
     private let systemPrompt: String
@@ -58,6 +51,7 @@ final class ConversationEngine: @unchecked Sendable {
     init(
         llm: any LLMServing,
         toolServer: any ToolServing,
+        speakerSession: String? = nil,
         preloadedTools: [ToolDefinition]? = nil,
         maxSteps: Int = Config.maxToolLoopSteps,
         systemPrompt: String = SystemPrompts.mainSystemPrompt,
@@ -91,6 +85,7 @@ final class ConversationEngine: @unchecked Sendable {
     ) {
         self.llm = llm
         self.toolServer = toolServer
+        self.speakerSession = speakerSession
         self.preloadedTools = preloadedTools
         self.maxSteps = maxSteps
         self.systemPrompt = systemPrompt
@@ -106,34 +101,20 @@ final class ConversationEngine: @unchecked Sendable {
             Message(role: "system", content: SystemPrompts.mainSystemPrompt)
         ],
         activeReminderText: String? = nil,
-        speakerInstruction: String? = nil,
+        speakers: SpeakerReport = .unrecognized,
         trailingInstructions: [String] = []
     ) async throws -> ConversationResult {
         var messages = history
         var durableMessages = history
-        var boundary: [String] = []
-        if let speakerInstruction {
-            boundary.append(speakerInstruction)
-        }
-        if let activeReminderText {
-            boundary.append(SystemPrompts.activeReminderResponseInstruction)
-            boundary.append(
-                """
-                Active reminder text:
-                \(activeReminderText)
-                """
-            )
-        }
-        boundary.append(contentsOf: trailingInstructions)
-
         let userMessage = Message(role: "user", content: userText)
         messages.append(userMessage)
         durableMessages.append(userMessage)
         onMessage(userMessage)
+        messages.append(contentsOf: speakers.toolMessages(repeatingReminder: activeReminderText))
 
-        if !boundary.isEmpty {
+        if !trailingInstructions.isEmpty {
             messages.append(
-                Message(role: "user", content: boundary.joined(separator: "\n\n"))
+                Message(role: "user", content: trailingInstructions.joined(separator: "\n\n"))
             )
         }
 
@@ -148,18 +129,15 @@ final class ConversationEngine: @unchecked Sendable {
         var successfulToolNames: [String] = []
         var toolCalls: [ToolCall] = []
         var toolResults: [String] = []
-        var reminderAddressed = activeReminderText == nil
 
         for step in 0..<maxSteps {
             try Task.checkCancellation()
             let passStart = CACurrentMediaTime()
             var firstTokenLogged = false
-            let toolChoice: LLMClient.ToolChoice? =
-                reminderAddressed ? nil : .function(name: reminderAddressTool)
             let assistantMessage = try await llm.chatStream(
                 messages: messages,
                 tools: tools,
-                toolChoice: toolChoice,
+                toolChoice: nil,
                 onDelta: { delta in
                     if !firstTokenLogged {
                         firstTokenLogged = true
@@ -203,7 +181,14 @@ final class ConversationEngine: @unchecked Sendable {
 
                     let result: String
                     do {
-                        result = try await toolServer.runTool(call)
+                        if call.function.name == SpeakerReport.toolName {
+                            // Not a real tool, but the model has seen it used.
+                            result = speakers.toolResult(
+                                repeatingReminder: activeReminderText)
+                        } else {
+                            result = try await toolServer.runTool(
+                                call, speakerSession: speakerSession)
+                        }
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -221,9 +206,6 @@ final class ConversationEngine: @unchecked Sendable {
                     Log.toolResult(call.function.name, result)
                     if toolSucceeded(result) {
                         successfulToolNames.append(call.function.name)
-                    }
-                    if call.function.name == reminderAddressTool {
-                        reminderAddressed = true
                     }
                     messages.append(toolHistoryMessage)
                     durableMessages.append(toolHistoryMessage)
@@ -259,10 +241,6 @@ final class ConversationEngine: @unchecked Sendable {
                 successfulToolNames: successfulToolNames,
                 finalMessages: durableMessages
             )
-        }
-
-        if !reminderAddressed {
-            throw ConversationEngineError.reminderAcknowledgementNotInvoked
         }
 
         throw ConversationEngineError.toolLoopExceeded

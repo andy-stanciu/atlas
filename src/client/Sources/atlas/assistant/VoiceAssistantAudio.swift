@@ -39,6 +39,7 @@ extension VoiceAssistant {
         }
 
         let pcm = floatToPCM16(samples, count: count)
+        let vadPCM = Config.persistentLogMode ? floatToPCM16(vad, count: count) : Data()
 
         lock.lock()
         defer {
@@ -47,7 +48,7 @@ extension VoiceAssistant {
 
         switch state {
         case .listening:
-            appendToPreRoll(pcm)
+            appendToPreRoll(pcm, vad: vadPCM)
             speechFrames = voiced ? speechFrames + 1 : 0
 
             if speechFrames >= Config.startSpeechFrames {
@@ -58,6 +59,8 @@ extension VoiceAssistant {
 
         case .recording:
             recording.append(pcm)
+            recordingVAD.append(vadPCM)
+            pendingTurn?.speakerStreams.last?.append(pcm)
             currentSegment?.append(pcm, sampleRate: Int(recordingSampleRate.rounded()))
 
             if voiced {
@@ -104,7 +107,7 @@ extension VoiceAssistant {
             }
 
         case .processing, .speaking:
-            appendToPreRoll(pcm)
+            appendToPreRoll(pcm, vad: vadPCM)
             speechFrames = voiced ? speechFrames + 1 : 0
             reactToSpeechWhileBusy()
         }
@@ -205,6 +208,7 @@ extension VoiceAssistant {
             state = .listening
             processingTurnIsLive = false
             recording = Data()
+            recordingVAD = Data()
             speechFrames = 0
             silenceFrames = 0
             clearPreRoll()
@@ -215,7 +219,7 @@ extension VoiceAssistant {
         }
     }
 
-    func appendToPreRoll(_ pcm: Data) {
+    func appendToPreRoll(_ pcm: Data, vad: Data) {
         let maxBytes = Int(
             recordingSampleRate
                 * Double(Config.preRollMilliseconds)
@@ -223,18 +227,19 @@ extension VoiceAssistant {
                 * 2
         )
 
-        preRollBuffers.append(pcm)
+        preRollBuffers.append((pcm, vad))
         preRollBytes += pcm.count
 
         while preRollBytes > maxBytes, !preRollBuffers.isEmpty {
             let removed = preRollBuffers.removeFirst()
-            preRollBytes -= removed.count
+            preRollBytes -= removed.speech.count
         }
     }
 
-    func joinedPreRoll() -> Data {
-        preRollBuffers.reduce(into: Data()) { result, buffer in
-            result.append(buffer)
+    func joinedPreRoll() -> (speech: Data, vad: Data) {
+        preRollBuffers.reduce(into: (Data(), Data())) { result, buffer in
+            result.0.append(buffer.speech)
+            result.1.append(buffer.vad)
         }
     }
 

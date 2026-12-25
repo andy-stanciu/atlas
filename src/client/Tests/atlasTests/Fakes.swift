@@ -258,20 +258,18 @@ final class FakeLLM: AssistantLLM, @unchecked Sendable {
     ) async throws -> String {
         text
     }
-
-    func extractSpeakerName(from utterance: String) async throws -> String? {
-        nil
-    }
 }
 
 final class FakeToolServer: SpeechQueueServing, @unchecked Sendable {
     let calls = Locked<[String]>([])
+    let sessions = Locked<[String?]>([])
 
     func availableTools() async throws -> [ToolDefinition] {
         []
     }
 
-    func runTool(_ call: ToolCall) async throws -> String {
+    func runTool(_ call: ToolCall, speakerSession: String?) async throws -> String {
+        sessions.mutate { $0.append(speakerSession) }
         calls.mutate { $0.append(call.function.name) }
         return #"{"ok":true}"#
     }
@@ -283,22 +281,42 @@ final class FakeToolServer: SpeechQueueServing, @unchecked Sendable {
     func markAnnouncementDelivered(speechID: Int) async throws {}
 }
 
-struct SpeakerUnavailable: Error {}
-
+/// Records what's streamed and answers with scripted reports, then an empty one.
 final class FakeSpeaker: SpeakerIdentifying, @unchecked Sendable {
-    func identify(_ wavURL: URL) async throws -> SpeakerIdentificationResponse {
-        throw SpeakerUnavailable()
+    struct Identify {
+        let sessionID: String
+        let segmentIDs: [Int]
+        /// Bytes received for those segments by the time of the call.
+        let bytes: Int
     }
 
-    func reinforce(profileID: Int, wavURL: URL) async throws -> SpeakerReinforceResponse {
-        throw SpeakerUnavailable()
+    let reports = Locked<[SpeakerReport]>([])
+    let identifies = Locked<[Identify]>([])
+    let ended = Locked<[String]>([])
+    let asked = Locked<[Int]>([])
+    private let audio = Locked<[Int: Int]>([:])
+
+    func appendAudio(sessionID: String, segmentID: Int, pcm: Data) async throws {
+        audio.mutate { $0[segmentID, default: 0] += pcm.count }
     }
 
-    func enrollAnonymous(wavURLs: [URL]) async throws -> SpeakerEnrollResponse {
-        throw SpeakerUnavailable()
+    func identify(sessionID: String, segmentIDs: [Int]) async throws -> SpeakerReport {
+        let received = audio.get()
+        let bytes = segmentIDs.reduce(0) { $0 + received[$1, default: 0] }
+        identifies.mutate {
+            $0.append(Identify(sessionID: sessionID, segmentIDs: segmentIDs, bytes: bytes))
+        }
+        return reports.mutate {
+            $0.isEmpty ? SpeakerReport(speakers: [], askNameProfileID: nil) : $0.removeFirst()
+        }
     }
 
-    func promote(profileID: Int, name: String) async throws -> SpeakerEnrollResponse {
-        throw SpeakerUnavailable()
+    func endSession(_ sessionID: String) async throws -> Data {
+        ended.mutate { $0.append(sessionID) }
+        return Data()
+    }
+
+    func markNameAsked(profileID: Int) async throws {
+        asked.mutate { $0.append(profileID) }
     }
 }

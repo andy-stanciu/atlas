@@ -1,5 +1,5 @@
 from enum import StrEnum
-from sqlalchemy import Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from db import Base
 
@@ -99,21 +99,16 @@ Index("speech_queue", SpeechItemRow.status, SpeechItemRow.created_at_utc)
 
 class SpeakerProfileRow(Base):
     __tablename__ = "speaker_profiles"
-    __table_args__ = (
-        UniqueConstraint(
-            "normalized_name",
-            name="one_profile_per_speaker_name",
-        ),
-    )
 
     id: Mapped[int] = mapped_column(
         Integer,
         primary_key=True,
         autoincrement=True,
     )
-    display_name: Mapped[str] = mapped_column(String, nullable=False)
-    normalized_name: Mapped[str] = mapped_column(String, nullable=False)
-    anonymous: Mapped[bool] = mapped_column(Integer, nullable=False, default=0)
+    # None means anonymous. Two people can share a name.
+    name: Mapped[str | None] = mapped_column(String)
+    name_asked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    conversations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at_utc: Mapped[str] = mapped_column(String, nullable=False)
     updated_at_utc: Mapped[str] = mapped_column(String, nullable=False)
 

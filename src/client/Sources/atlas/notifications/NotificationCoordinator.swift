@@ -123,6 +123,8 @@ actor NotificationCoordinator {
         }
     }
 
+    /// The user talked without finishing the reminder, so a later goodbye
+    /// shouldn't finish it either.
     func markReminderStillActive() {
         currentReminderWasDeferred = true
     }
@@ -276,7 +278,7 @@ actor NotificationCoordinator {
     }
 
     /// Direct server-side path for "bye" while a reminder is active — bypasses
-    /// the LLM entirely, so it always addresses with acknowledged=true.
+    /// the LLM entirely, so it always turns the reminder off.
     @discardableResult
     func acknowledgeActiveReminder() async -> Bool {
         guard acknowledgementEligibleReminderSnapshot() != nil else {
@@ -293,9 +295,10 @@ actor NotificationCoordinator {
                     function: ToolFunctionCall(
                         index: nil,
                         name: "address_reminder",
-                        arguments: ["acknowledged": .bool(true)]
+                        arguments: [:]
                     )
-                )
+                ),
+                speakerSession: nil
             )
 
             struct AddressReminderResult: Decodable {

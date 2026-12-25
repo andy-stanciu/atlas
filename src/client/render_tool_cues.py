@@ -40,6 +40,8 @@ CUES = {
     "tool_schedule_sequence": "Scheduling that sequence.",
     "tool_list_sequences": "Checking your sequences.",
     "tool_cancel_sequence": "Canceling that sequence.",
+    "tool_set_user_name": "Updating your name.",
+    "tool_forget_user_name": "Forgetting your name.",
 }
 
 

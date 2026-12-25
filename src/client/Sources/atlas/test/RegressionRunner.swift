@@ -56,7 +56,11 @@ enum RegressionTests {
         }
         let toolServer = RegressionToolServer(tools: tools)
         let engine = ConversationEngine(llm: LLMClient(), toolServer: toolServer)
-        let cases = RegressionCase.all
+        // `--test names` runs only cases whose name contains "names".
+        let filter = CommandLine.arguments.drop { $0 != "--test" }.dropFirst().first
+        let cases = RegressionCase.all.filter {
+            filter == nil || $0.name.localizedCaseInsensitiveContains(filter!)
+        }
         var passedNames: [String] = []
         var failedNames: [String] = []
 
@@ -69,7 +73,7 @@ enum RegressionTests {
         )
 
         for testCase in cases {
-            await toolServer.reset()
+            await toolServer.reset(results: testCase.toolResults)
 
             out.blank()
             out.line("────────────────────────────────────────")
@@ -80,7 +84,12 @@ enum RegressionTests {
             do {
                 let result = try await engine.respond(
                     to: testCase.prompt,
-                    activeReminderText: testCase.activeReminderText
+                    history: [
+                        Message(role: "system", content: SystemPrompts.mainSystemPrompt)
+                    ] + testCase.history,
+                    activeReminderText: testCase.activeReminderText,
+                    speakers: SpeakerReport(
+                        speakers: testCase.speakers, askNameProfileID: nil)
                 )
                 let calls = await toolServer.calls()
                 let failures = testCase.validate(result: result, calls: calls)

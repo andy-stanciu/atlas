@@ -265,31 +265,6 @@ final class LLMClient: @unchecked Sendable {
         return speech
     }
 
-    func extractSpeakerName(from utterance: String) async throws -> String? {
-        let response = try await chatStream(
-            messages: [
-                Message(
-                    role: "system",
-                    content: SystemPrompts.speakerNameExtractionInstruction
-                ),
-                Message(role: "user", content: utterance),
-            ],
-            tools: [],
-            // extraction should be temperature 0
-            temperature: 0,
-            prefixTracked: false,
-            onDelta: { _ in }
-        )
-
-        let trimmed = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard trimmed.uppercased() != "NO_NAME_PROVIDED", !trimmed.isEmpty else {
-            return nil
-        }
-
-        return trimmed
-    }
-
     // MARK: - Internals
 
     private static func normalizeMessages(

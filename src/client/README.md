@@ -1,6 +1,6 @@
 # Atlas client
 
-The Swift executable `atlas` is the brain of Atlas. It runs on the Mac and owns everything in a conversation: the satellite connection, turn-taking, speech recognition, the LLM tool loop, speech synthesis, scheduled speech (reminders and announcements), speaker enrollment, and music streaming to the satellite.
+The Swift executable `atlas` is the brain of Atlas. It runs on the Mac and owns everything in a conversation: the satellite connection, turn-taking, speech recognition, the LLM tool loop, speech synthesis, scheduled speech (reminders and announcements), asking for names, and music streaming to the satellite.
 
 It's a SwiftPM executable target (`Package.swift`, macOS 14+) with no external dependencies, plus a unit-test target (`Tests/atlasTests`).
 
@@ -10,6 +10,7 @@ It's a SwiftPM executable target (`Package.swift`, macOS 14+) with no external d
 swift build
 swift run atlas                 # normal operation
 swift run atlas --test          # regression suite (see below)
+swift run atlas --test Names    # only cases whose name contains "Names"
 ./test.sh                       # turn-taking unit tests (see below)
 ```
 
@@ -23,7 +24,7 @@ It expects the tool server on `127.0.0.1:8090` and the LLM/STT/TTS servers on th
 
 ### Configuration
 
-All tuning lives in [`Config.swift`](Sources/atlas/Config.swift) as static constants: server endpoints, LLM model and limits, VAD and endpointing thresholds, conversation timeouts, wake words, speaker-recognition thresholds, volumes, music ducking, logging and debug switches. A few values can be overridden with environment variables:
+All tuning lives in [`Config.swift`](Sources/atlas/Config.swift) as static constants: server endpoints, LLM model and limits, VAD and endpointing thresholds, conversation timeouts, wake words, volumes, music ducking, logging and debug switches. A few values can be overridden with environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -49,7 +50,7 @@ flowchart TB
     subgraph Asst["assistant/"]
         VA["VoiceAssistant<br/>(state machine, split across VoiceAssistant*.swift)"]
         CE[ConversationEngine<br/>tool loop]
-        SEC[SpeakerEnrollmentCoordinator]
+        SS[SpeakerStream]
         PP["SentenceAccumulator · ReplyPostProcessor<br/>TranscriptCorrection · ConversationClosing"]
     end
 
@@ -94,18 +95,18 @@ flowchart TB
 | `assistant/VoiceAssistantConversation.swift` | Conversation start/end, timeouts, per-conversation tool cache, wake-word matching. |
 | `assistant/VoiceAssistantPlayback.swift` | Playback bookkeeping (epochs, the hold gate), thinking fillers, tool cues, reminder/announcement delivery. |
 | `assistant/VoiceAssistantMusic.swift` | Music duck target from assistant state. |
-| `assistant/ConversationEngine.swift` | LLM ↔ tool loop (≤ `maxToolLoopSteps`), forced `address_reminder` when a reminder is active. Also used by the regression suite. |
+| `assistant/ConversationEngine.swift` | LLM ↔ tool loop (≤ `maxToolLoopSteps`). Also used by the regression suite. |
 | `assistant/ConversationDependencies.swift` | Protocols for everything the assistant talks to (satellite, sfx, TTS, STT sessions, LLM, tool server, speaker service), so the engine and the assistant can run against fakes. |
 | `assistant/SystemPrompts.swift` | The main system prompt and every per-turn instruction. |
 | `assistant/SentenceAccumulator.swift` | Splits the streamed reply into speakable chunks (≥ 50 chars per sentence, forced split near 300). |
 | `assistant/ReplyPostProcessor.swift` | Drops emoji and trailing "anything else?" offers; spells clock times as words. |
 | `assistant/TranscriptCorrection.swift` | Fixes common STT mishearings ("alice"/"alex" → "Atlas", "buy Atlas" → "Bye, Atlas"). |
 | `assistant/ConversationClosing.swift` | Detects closing phrases addressed to Atlas ("thanks Atlas", "that's all Atlas"). |
-| `assistant/SpeakerEnrollmentCoordinator.swift` | Anonymous enrollment, reinforcement, asking for and applying a name. |
+| `assistant/SpeakerStream.swift` | Streams a recorded segment to the tool server for speaker ID while the user talks. |
 | `networking/SatelliteLink.swift` | TCP server for the satellite: frame parsing, paced TTS bursts, music backlog, control frames. |
 | `networking/LinkStats.swift` | Link write/stall diagnostics. |
 | `networking/STTClient.swift`, `MsgPack.swift` | Kyutai streaming STT over WebSocket + MessagePack; 16 → 24 kHz resampling; pause-score smoothing. |
-| `networking/LLMClient.swift`, `LLMPrefixStability.swift` | Streaming chat completions with tool calls; one-shot generators for scheduled speech and name extraction; optional prefix-cache regression check. |
+| `networking/LLMClient.swift`, `LLMPrefixStability.swift` | Streaming chat completions with tool calls; one-shot generators for scheduled speech; optional prefix-cache regression check. |
 | `networking/TTSClient.swift` | Kokoro TTS client (one request at a time, auto-reconnect). |
 | `networking/ToolServerClient.swift`, `SpeakerClient.swift` | Tool server HTTP API. |
 | `notifications/` | `NotificationCoordinator` (actor): polls the speech queue, repeats reminders, tracks acknowledgement. |
@@ -141,7 +142,7 @@ stateDiagram-v2
 
 ### Turns and attempts
 
-A **user turn** (`PendingUserTurn`) is one or more recorded **segments**, each with its own STT session. Atlas answers it with an **attempt** (`TurnContext`): speaker ID → enrollment/closing/reminder handling → LLM and tools → TTS → history commit. Every attempt gets a new, increasing turn ID, and `activeTurn` is the only attempt allowed to act. Superseding an attempt cancels its task (STT finishing, speaker ID, the tool loop, the sentence speaker), stale TTS requests are skipped before synthesis, and completions from flushed audio are ignored by playback epoch. Each step with a side effect checks the attempt is still current, under the lock.
+A **user turn** (`PendingUserTurn`) is one or more recorded **segments**, each with its own STT session. Atlas answers it with an **attempt** (`TurnContext`): speaker ID → closing/reminder handling → LLM and tools → TTS → history commit. Every attempt gets a new, increasing turn ID, and `activeTurn` is the only attempt allowed to act. Superseding an attempt cancels its task (STT finishing, speaker ID, the tool loop, the sentence speaker), stale TTS requests are skipped before synthesis, and completions from flushed audio are ignored by playback epoch. Each step with a side effect checks the attempt is still current, under the lock.
 
 An attempt can be **on hold**. A held attempt keeps generating but waits at its gates: before side effects, before each tool batch, before playing any audio, and before committing history (`whenReleased`).
 
@@ -149,15 +150,15 @@ The line between continuing a turn and interrupting it is the moment Atlas audib
 
 - **Continuation (before Atlas responds):** new speech puts the attempt on hold and records another segment of the same turn. A playing filler is flushed. On the segment's first STT word the attempt is voided. When the user stops, a new attempt runs over the whole turn ("turn on the lights" + "in the kitchen"). If the voided attempt had already run tools, their calls and results are carried forward and the new words go in as a follow-up message, so nothing runs twice. If the segment had no words (noise), the held attempt resumes.
 - **Barge-in (after Atlas responds):** immediate, with no grace period. Playback is flushed, the attempt is superseded, and a new turn starts. History keeps what the user heard: completed tool rounds plus only the reply sentences that started playing. The next turn's trailing instructions tell the model it was interrupted.
-- **Proactive speech** (reminders, announcements, and turns Atlas starts itself, such as asking a new speaker's name) can only be barged into after `Config.interruptGracePeriodSeconds` (1 s). A proactive turn that hasn't spoken yet gives way as soon as the user talks: it's cancelled and the name request is rescheduled.
+- **Proactive speech** (reminders, announcements, and turns Atlas starts itself, such as asking a familiar voice for a name) can only be barged into after `Config.interruptGracePeriodSeconds` (1 s). A proactive turn that hasn't spoken yet gives way as soon as the user talks: it's cancelled, and the name question waits for a later turn.
 
 ## Conversation engine and prompts
 
-`ConversationEngine.respond` appends the user message, plus a trailing user message with any per-turn instructions (speaker name, active-reminder rules, closing/farewell, name request), then loops: stream a completion → run any tool calls against the tool server → repeat until the model produces text.
+`ConversationEngine.respond` appends the user message, plus a trailing user message with any per-turn instructions (closing/farewell), then loops: stream a completion → run any tool calls against the tool server → repeat until the model produces text.
 
 - History is capped at 24 messages and trimmed to the most recent 14 (the system prompt is always kept).
 - Prompts are deliberately prefix-stable for vLLM's prefix cache: the system prompt and history never change mid-conversation, and JSON is encoded with sorted keys. Set `Config.llmPrefixStabilityCheck = true` to log whenever the shared prefix between consecutive requests shrinks.
-- While a reminder is active, the first step uses `tool_choice` to force `address_reminder`. A closing phrase acknowledges the reminder directly, without the LLM.
+- While a reminder is active, its text rides along in the `identify_speaker` result. The LLM calls `address_reminder` only if the user is done with it and otherwise answers normally. A closing phrase acknowledges the reminder directly, without the LLM.
 - Tool definitions are fetched from the tool server at the start of each conversation, so edits to `tools.json` apply to the next conversation.
 
 ## Scheduled speech
@@ -165,15 +166,16 @@ The line between continuing a turn and interrupting it is the moment Atlas audib
 `NotificationCoordinator` polls `GET /speech/next` every 2 s. Delivery only starts when the assistant is idle (state `listening`, no audio queued).
 
 - **Announcements** are phrased by the LLM (verbatim, maybe with "Heads up"), played once, then marked delivered.
-- **Reminders** are phrased by the LLM (with "reminder number N" on repeats), played every 30 s up to 20 times, and open a conversation so you can reply. "Done", "cancel it" and similar replies go through `address_reminder`; a polite "thanks" keeps the reminder active.
+- **Reminders** are phrased by the LLM (with "reminder number N" on repeats), played every 30 s up to 20 times, and open a conversation so you can reply. "Done", "cancel it" and similar replies go through `address_reminder`; a polite "thanks" keeps the reminder active. What Atlas said joins the history, so you can ask about it.
 
 ## Speaker recognition
 
-Each turn's WAV goes to `POST /speaker/identify` (2 s timeout).
+The [tool server](../tool-server/README.md#speaker-identification) does the work; the client streams it audio and acts on the answer.
 
-- **Known, named** speakers get a speaker-context instruction ("the current user's name is …").
-- **Unknown/uncertain** clips of 3 s or more trigger an anonymous enrollment, once per anonymous speaker.
-- **Confident matches** (similarity ≥ 0.6, ≥ 3 s of audio) are sent to `/reinforce` to improve the profile. For anonymous profiles, the server sets `ask_identification` every third accepted sample. The client then speaks a "By the way…" name request after the reply, extracts the name from the answer with a one-shot LLM call, and calls `/promote`.
+- Each conversation has a **speaker session**. Segments are streamed to it in 0.5 s chunks as they're recorded, so asking who spoke at the end of a turn is quick. Name tool calls carry the session ID, so the LLM never handles profile IDs.
+- The LLM is told **who is speaking** through a finished `identify_speaker` tool call that the client adds after each user message (`SpeakerReport.toolMessages`). It isn't a real tool and isn't kept in history. A plain note doesn't work: once Atlas has said "I don't have your name", the model believes that over a note, but it trusts tool results. Tentative matches use the name too.
+- When the server says a voice is familiar and was never asked, Atlas asks `Config.nameQuestion` once its reply has **finished playing**. The question joins the history and counts as asked the moment it starts; if the user talks first, it waits for a later turn. The answer is an ordinary turn: the LLM calls `set_user_name` or moves on.
+- Ending the conversation ends the session, and that's when the server learns voices.
 
 ## Satellite link
 
@@ -189,7 +191,10 @@ session-2026-10-24T15-22-03/
 ├── conversation-1/
 │   ├── conversation-transcript.txt
 │   ├── turn-1-speech.wav
+│   ├── turn-1-speech-vad.wav    # second mic channel
 │   ├── turn-1-speech.txt
+│   ├── turn-1-speakers.json     # speaker decision: scores, voices, windows, reasons
+│   ├── speaker-learning.json    # what profiles learned at the end
 │   └── turn-1-response.txt      # tool calls, tool results, spoken reply
 └── unattached/                  # turns outside a conversation (e.g. no wake word)
 ```
@@ -206,7 +211,7 @@ To add a case, append to the relevant `RegressionCases+<Area>.swift` file. If it
 
 ## Unit tests
 
-`./test.sh` runs `Tests/atlasTests` with swift-testing. It's a wrapper for `swift test`: with only the Command Line Tools installed, it adds the framework search paths swift-testing needs. The tests drive a real `VoiceAssistant` through `handleAudio`, with fakes for the satellite (timed playback), STT (scripted transcripts), LLM (scripted steps that can wait on a gate), TTS, tools, and the speaker service. A test takes about a second and needs no network. They cover continuation, noise during processing, barge-in timing and history trimming, the reminder grace period, tool-context carry-over, and tool cues and fillers.
+`./test.sh` runs `Tests/atlasTests` with swift-testing. It's a wrapper for `swift test`: with only the Command Line Tools installed, it adds the framework search paths swift-testing needs. The tests drive a real `VoiceAssistant` through `handleAudio`, with fakes for the satellite (timed playback), STT (scripted transcripts), LLM (scripted steps that can wait on a gate), TTS, tools, and the speaker service. A test takes about a second and needs no network. They cover continuation, noise during processing, barge-in timing and history trimming, the reminder grace period, tool-context carry-over, tool cues and fillers, and the speaker session and name question.
 
 ## Tool cues
 

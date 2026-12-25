@@ -77,9 +77,10 @@ struct Config {
     static let wakeWords: Set<String> = ["atlas", "alice"]
 
     // Speaker identification
-    static let speakerReinforceThreshold = 0.60
-    static let speakerReinforceMinimumDurationSeconds = 3.0
-    static let speakerEnrollmentMinimumClipSeconds = 3.0
+    static let speakerChunkBytes = 16_000  // 0.5 s at 16 kHz
+    static let nameQuestion =
+        "By the way, I recognize your voice, but I don't know your name. "
+        + "What should I call you? No worries if you'd rather not say."
 
     // Spoken feedback
     static let thinkingFillers = [
@@ -116,8 +117,8 @@ struct Config {
     static let debugDownlinkStats = false
     static let printTimingDebug = false
     static let printPostprocessDebug = false
-    static let printSpeakerDebug = false
-    static let printToolCallDebug = false
+    static let printSpeakerDebug = true
+    static let printToolCallDebug = true
     static let printEndpointDebug = false
     static let printMusicDebug = false
     static let printLinkDebug = false

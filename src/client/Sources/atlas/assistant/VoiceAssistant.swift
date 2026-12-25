@@ -35,7 +35,6 @@ final class VoiceAssistant {
     let makeRecognizer: SpeechRecognizerFactory
     let settings: AssistantSettings
     let now: @Sendable () -> CFTimeInterval
-    let speakerEnrollment: SpeakerEnrollmentCoordinator
     let playback: AudioPlayback
     var notificationCoordinator: NotificationCoordinator?
 
@@ -54,9 +53,11 @@ final class VoiceAssistant {
         }
     }
     var recording = Data()
+    /// The VAD channel of `recording`, kept only for the logs.
+    var recordingVAD = Data()
     var recordingSampleRate: Double = 16_000
 
-    var preRollBuffers = [Data]()
+    var preRollBuffers = [(speech: Data, vad: Data)]()
     var preRollBytes = 0
 
     var speechFrames = 0
@@ -79,6 +80,9 @@ final class VoiceAssistant {
 
     // MARK: Turns
 
+    /// The tool server's speaker session for this conversation. Outside a
+    /// conversation, every new turn gets its own.
+    var speakerSessionID = UUID().uuidString
     var nextTurnID = 1
     var nextSegmentID = 1
     /// The generation attempt that may currently speak, run tools, and commit.
@@ -90,6 +94,9 @@ final class VoiceAssistant {
     var currentPauseScore: Double = 0
     /// Set by a barge-in; carried into the next user turn's instructions.
     var pendingInterruptionNote: String?
+
+    /// Profile to ask for a name once the current reply has finished playing.
+    var pendingNameQuestion: Int?
 
     // MARK: Playback
 
@@ -125,10 +132,6 @@ final class VoiceAssistant {
         makeRecognizer = dependencies.makeRecognizer
         settings = dependencies.settings
         now = dependencies.now
-        speakerEnrollment = SpeakerEnrollmentCoordinator(
-            speakerClient: dependencies.speaker,
-            llm: dependencies.llm
-        )
 
         playback = AudioPlayback(tts: dependencies.tts, queue: ttsQueue)
     }

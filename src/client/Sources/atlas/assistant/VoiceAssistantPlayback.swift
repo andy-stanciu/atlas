@@ -84,6 +84,8 @@ extension VoiceAssistant {
             return
         }
         turn.utteranceStarted = true
+        turn.onUtteranceStarted?()
+        turn.onUtteranceStarted = nil
         if pendingTurn?.attempt === turn {
             pendingTurn = nil
         }
@@ -163,6 +165,13 @@ extension VoiceAssistant {
     /// Back to idle listening after a turn or playback ends normally.
     /// Call under the lock.
     func enterListening() {
+        if let profileID = pendingNameQuestion {
+            pendingNameQuestion = nil
+            if conversationActive, !shouldEndConversationAfterSpeech {
+                askForName(profileID: profileID)
+                return
+            }
+        }
         state = .listening
         speechFrames = 0
         silenceFrames = 0
@@ -263,6 +272,13 @@ extension VoiceAssistant {
             return .notStarted
         }
         await onStarted()
+        // So the user can ask about what Atlas just said.
+        lock.withLock {
+            if conversationActive {
+                history.append(Message(role: "assistant", content: text))
+                trimHistory()
+            }
+        }
 
         return await withCheckedContinuation { continuation in
             let started = lock.withLock { () -> Bool in

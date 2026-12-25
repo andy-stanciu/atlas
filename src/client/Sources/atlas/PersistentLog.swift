@@ -104,6 +104,26 @@ enum PersistentLog {
         try? transcript.write(to: path(handle, "speech.txt"), atomically: true, encoding: .utf8)
     }
 
+    /// The second mic channel and the speaker decision, for tuning speaker ID
+    /// (see speaker_replay.py in the tool server).
+    static func saveSpeakers(_ handle: TurnHandle, report: SpeakerReport?, vad: STTInput) {
+        if !vad.pcm.isEmpty {
+            try? writeWAV(
+                pcm: vad.pcm, sampleRate: vad.sampleRate, to: path(handle, "speech-vad.wav"))
+        }
+        if let report {
+            try? report.raw.write(to: path(handle, "speakers.json"))
+        }
+    }
+
+    static var conversationFolder: URL? {
+        lock.withLock { currentConversationURL }
+    }
+
+    static func saveSpeakerLearning(_ report: Data, in folder: URL) {
+        try? report.write(to: folder.appendingPathComponent("speaker-learning.json"))
+    }
+
     static func saveDiscarded(_ input: STTInput, transcript: String, reason: String) {
         guard let handle = beginTurn() else { return }
         saveSpeech(handle, input: input, transcript: transcript)

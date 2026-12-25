@@ -6,9 +6,14 @@ extension VoiceAssistant {
     /// Starts recording a speech segment: a new user turn, or more of the
     /// pending one. Each segment gets its own STT session. Call under the lock.
     func startRecordingSegment(preRoll: Data? = nil) {
-        let audio = preRoll ?? joinedPreRoll()
+        pendingNameQuestion = nil
+        let buffered = joinedPreRoll()
+        let audio = preRoll ?? buffered.speech
 
         if pendingTurn == nil {
+            if !conversationActive {
+                speakerSessionID = UUID().uuidString
+            }
             pendingTurn = PendingUserTurn(
                 woke: wakeLatched,
                 interruptionNote: pendingInterruptionNote
@@ -36,9 +41,15 @@ extension VoiceAssistant {
         )
         let segment = RecognizerSegment(id: segmentID, index: index, session: session)
 
+        let speakerStream = SpeakerStream(
+            sessionID: speakerSessionID, segmentID: segmentID, client: speakerClient)
+        speakerStream.append(audio)
+        turn.speakerStreams.append(speakerStream)
+
         currentSegment = segment
         currentPauseScore = 0
         recording = audio
+        recordingVAD = preRoll == nil ? buffered.vad : Data()
         speechFrames = 0
         silenceFrames = 0
         clearPreRoll()
@@ -54,10 +65,12 @@ extension VoiceAssistant {
             return
         }
         let pcm = recording
+        let vad = recordingVAD
         let sampleRate = recordingSampleRate
 
         currentSegment = nil
         recording = Data()
+        recordingVAD = Data()
         speechFrames = 0
         silenceFrames = 0
         clearPreRoll()
@@ -65,6 +78,7 @@ extension VoiceAssistant {
 
         guard pcm.count >= Config.minimumRecordingBytes else {
             segment.cancel()
+            turn.speakerStreams.removeAll { $0.segmentID == segment.id }
             turn.complete(segment.index, with: .empty)
             evaluatePendingTurn(turn)
             return
@@ -82,9 +96,10 @@ extension VoiceAssistant {
             guard let self else {
                 return
             }
-            let result = await self.timed("STT") {
+            var result = await self.timed("STT") {
                 await segment.finish()
             }
+            result.vad = vad
             self.segmentFinished(turn: turn, index: segment.index, result: result)
         }
     }

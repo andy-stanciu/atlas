@@ -13,7 +13,7 @@ extension VoiceAssistant {
     func streamLLM(
         _ userText: String,
         turn: TurnContext,
-        speakerInstruction: String? = nil,
+        speakers: SpeakerReport? = nil,
         trailingInstructions: [String] = [],
         purpose: PlaybackPurpose
     ) async throws -> StreamedTurnResult {
@@ -35,6 +35,7 @@ extension VoiceAssistant {
         let engine = ConversationEngine(
             llm: llm,
             toolServer: toolServer,
+            speakerSession: lock.withLock { speakerSessionID },
             preloadedTools: tools,
             onToolBatch: { [weak self] calls in
                 // A pass that calls tools: drop any unflushed preamble
@@ -61,7 +62,7 @@ extension VoiceAssistant {
             to: userText,
             history: snapshot,
             activeReminderText: activeReminder?.text,
-            speakerInstruction: speakerInstruction,
+            speakers: speakers ?? .unrecognized,
             trailingInstructions: trailingInstructions
         )
         Log.timing(
@@ -78,15 +79,10 @@ extension VoiceAssistant {
 
         // address_reminder already ran, so record its outcome even if the
         // turn is later voided (a re-attempt carries the call forward).
-        if let status = addressReminderStatus(result) {
-            switch status {
-            case "acknowledged":
-                await notificationCoordinator?.markReminderAcknowledged()
-            case "still_active":
-                await notificationCoordinator?.markReminderStillActive()
-            default:
-                break
-            }
+        if result.successfulToolNames.contains("address_reminder") {
+            await notificationCoordinator?.markReminderAcknowledged()
+        } else if activeReminder != nil {
+            await notificationCoordinator?.markReminderStillActive()
         }
 
         if let remaining = accumulator.finish() {
@@ -136,18 +132,5 @@ extension VoiceAssistant {
             }
         }
         return printedAnyText
-    }
-
-    private func addressReminderStatus(_ result: ConversationResult) -> String? {
-        struct AddressReminderResult: Decodable { let status: String? }
-
-        for (call, resultText) in zip(result.toolCalls, result.toolResults) {
-            guard call.function.name == "address_reminder",
-                let data = resultText.data(using: .utf8),
-                let decoded = try? JSONDecoder().decode(AddressReminderResult.self, from: data)
-            else { continue }
-            return decoded.status
-        }
-        return nil
     }
 }

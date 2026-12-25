@@ -7,7 +7,7 @@ A self-hosted voice assistant for the home. Say "Hey Atlas" to a small satellite
 - **Conversation:** "Hey Atlas" opens a conversation. Follow-ups don't need the wake word until the conversation times out (5 s of silence after a reply) or you close it with a phrase addressed to Atlas ("thanks Atlas", "that's all Atlas", "bye Atlas"). Replies are streamed and spoken sentence by sentence, and you can interrupt them at any time (barge-in).
 - **Tools:** lights by room, one-off and recurring reminders, scheduled sequences of actions (lights, announcements, reminders), the current date and time, and Spotify playback. Tools are declared in [`tools.json`](src/tool-server/tools.json) and run by the tool server. Lights are currently an in-memory stub; no real light hardware is connected yet.
 - **Reminders that persist:** a due reminder is spoken and repeated every 30 s until you tell Atlas it's done. Announcements are spoken once, word for word.
-- **Speaker recognition:** voices are matched against stored profiles, and known users are addressed by name. Unknown voices are enrolled anonymously and improve over time. Atlas occasionally asks an anonymous speaker for their name; declining is fine.
+- **Speaker recognition:** Atlas tells voices apart while it listens, even several in one conversation, and addresses people it knows by name. Tell it your name, correct it, or ask it to forget you at any time. It asks a familiar but unnamed voice for a name once, ever; no means no.
 - **Music:** Spotify plays through the satellite and is automatically ducked and low-passed while Atlas is listening or speaking.
 
 ## Devices
@@ -71,7 +71,7 @@ sequenceDiagram
         STT-->>C: words + pause score
     end
     Note over C: end of turn: pause score ≥ 0.7 after ~300 ms of silence,<br/>or 2.5 s of silence
-    C->>T: POST /speaker/identify (turn WAV)
+    C->>T: POST /speaker/sessions/<id>/identify<br/>(audio was streamed while listening)
     T-->>C: known / uncertain / unknown
     loop tool loop (≤ 16 steps)
         C->>L: chat/completions (stream, tools)
@@ -91,7 +91,7 @@ A few details that shape the behavior:
 - **Wake gating happens on the device.** The satellite sends nothing upstream until it hears "hey atlas" or the client holds the uplink open (`CTRL_LISTEN`), which the client does for as long as a conversation is active.
 - **Two mic channels.** The XVF3800 provides a "comms" channel and an "ASR" channel. Each uplink frame carries both: one is sent to STT and recorded; the other drives the client's energy-based voice-activity detection and barge-in. The channel assignment is set by `MIC_STT_CHANNEL`/`MIC_VAD_CHANNEL` in the firmware (STT currently uses the ASR channel).
 - **Turn-taking.** The client runs a small state machine (`listening → recording → processing → speaking`). If you keep talking before Atlas starts answering, your words join the same turn and the half-finished answer is thrown away. Once Atlas has started answering (reply audio or a tool cue), speaking interrupts it right away and starts a new turn. Reminders, announcements, and questions Atlas asks on its own get a 1 s grace period first. Details are in the [client README](src/client/README.md#turn-taking).
-- **Prompt layout for prefix caching.** The system prompt and conversation history stay byte-stable between requests. Per-turn instructions (speaker name, active reminder, closing) ride in a trailing user message, so vLLM's prefix cache keeps prefill fast.
+- **Prompt layout for prefix caching.** The system prompt and conversation history stay byte-stable between requests. Who is speaking and per-turn instructions (active reminder, closing) ride in trailing messages, so vLLM's prefix cache keeps prefill fast.
 - **Scheduled speech.** The tool server's scheduler queues due reminders and announcements; the client polls `/speech/next` every 2 s and speaks them when Atlas is idle.
 
 ## Repository layout

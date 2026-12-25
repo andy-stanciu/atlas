@@ -11,6 +11,7 @@ final class Harness {
     let stt = RecognizerScript()
     let llm = FakeLLM()
     let tools = FakeToolServer()
+    let speaker = FakeSpeaker()
     let clock = Locked<CFTimeInterval>(1_000)
     let assistant: VoiceAssistant
 
@@ -26,7 +27,7 @@ final class Harness {
                 makeRecognizer: stt.makeFactory(),
                 llm: llm,
                 toolServer: tools,
-                speaker: FakeSpeaker(),
+                speaker: speaker,
                 settings: settings,
                 now: { clock.get() }
             )
@@ -186,7 +187,8 @@ struct TurnTakingTests {
         try await h.waitUntil("the new turn calls the LLM") { h.llm.requests.get().count == 2 }
 
         let request = h.llm.requests.get()[1]
-        let assistantReplies = request.filter { $0.role == "assistant" }.map(\.content)
+        let assistantReplies = request.filter { $0.role == "assistant" && !$0.content.isEmpty }
+            .map(\.content)
         #expect(assistantReplies == ["Here is the first sentence, long enough to be flushed on its own."])
         let users = h.userMessages(ofRequest: 1)
         #expect(users.contains("actually never mind"))
@@ -213,6 +215,7 @@ struct TurnTakingTests {
         try await h.waitUntil("the reminder reports the interruption") {
             outcome.get() == .interrupted
         }
+        #expect(h.history.last?.content == "Time to stretch.")
     }
 
     @Test func continuationAfterAToolRanCarriesTheToolContext() async throws {
@@ -268,7 +271,7 @@ struct TurnTakingTests {
         #expect(!users.contains { $0.contains("turn on the light wait stop") })
         // The interrupted turn keeps its tool round but no unheard reply.
         let request = h.llm.requests.get()[2]
-        #expect(request.contains { $0.role == "tool" })
+        #expect(request.filter { $0.role == "tool" }.count == 2)  // set_light, identify_speaker
         #expect(!request.contains { $0.content == "Done." })
         #expect(!h.spoken.contains("Done."))
     }

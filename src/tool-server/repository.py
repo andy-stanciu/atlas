@@ -1,5 +1,5 @@
 import json
-from sqlalchemy import func, select, update, delete
+from sqlalchemy import select, update, delete
 from db import Base, Session, engine
 from models import (
     ReminderRow,
@@ -333,207 +333,122 @@ class Repository:
 
         return superseded
 
-    def create_speaker_profile(
-        self,
-        display_name,
-        normalized_name,
-        samples,
-        max_samples,
-        anonymous=False,
-    ):
-        now = to_storage(now_utc())
-
-        with Session.begin() as session:
-            profile_exists = (
-                session.scalars(
-                    select(SpeakerProfileRow.id)
-                    .where(SpeakerProfileRow.normalized_name == normalized_name)
-                    .limit(1)
-                ).first()
-                is not None
-            )
-
-            if profile_exists:
-                return None
-
-            profile = SpeakerProfileRow(
-                display_name=display_name,
-                normalized_name=normalized_name,
-                anonymous=anonymous,
-                created_at_utc=now,
-                updated_at_utc=now,
-            )
-            session.add(profile)
-            session.flush()
-
-            for sample in samples[-max_samples:]:
-                profile.samples.append(
-                    SpeakerSampleRow(
-                        embedding_json=json.dumps(sample["embedding"]),
-                        duration_seconds=sample["duration_seconds"],
-                        created_at_utc=now,
-                    )
-                )
-
-            session.flush()
-
-            return {
-                "id": profile.id,
-                "display_name": profile.display_name,
-                "anonymous": profile.anonymous,
-                "sample_count": len(profile.samples),
-            }
-
-    def promote_speaker_profile(self, profile_id, display_name, normalized_name):
-        now = to_storage(now_utc())
-
-        with Session.begin() as session:
-            profile = session.get(SpeakerProfileRow, profile_id)
-
-            if profile is None or not profile.anonymous:
-                return None
-
-            name_taken = (
-                session.scalars(
-                    select(SpeakerProfileRow.id)
-                    .where(SpeakerProfileRow.normalized_name == normalized_name)
-                    .limit(1)
-                ).first()
-                is not None
-            )
-
-            if name_taken:
-                return None
-
-            profile.display_name = display_name
-            profile.normalized_name = normalized_name
-            profile.anonymous = False
-            profile.updated_at_utc = now
-            session.flush()
-
-            return {
-                "id": profile.id,
-                "display_name": profile.display_name,
-                "anonymous": profile.anonymous,
-                "sample_count": len(profile.samples),
-            }
-
-    def delete_stale_anonymous_profiles(self, older_than_utc):
-        with Session.begin() as session:
-            stale = session.scalars(
-                select(SpeakerProfileRow).where(
-                    SpeakerProfileRow.anonymous,
-                    SpeakerProfileRow.updated_at_utc < to_storage(older_than_utc),
-                )
-            ).all()
-
-            count = len(stale)
-
-            for profile in stale:
-                session.delete(profile)
-
-            return count
-
-    def list_speaker_profiles(self):
+    def speaker_profiles(self):
         with Session() as session:
-            profiles = session.scalars(
-                select(SpeakerProfileRow).order_by(SpeakerProfileRow.display_name)
-            ).all()
-
-            return [
-                {
-                    "id": profile.id,
-                    "display_name": profile.display_name,
-                    "anonymous": profile.anonymous,
-                    "created_at_utc": profile.created_at_utc,
-                    "updated_at_utc": profile.updated_at_utc,
-                    "sample_count": len(profile.samples),
-                }
-                for profile in profiles
-            ]
-
-    def speaker_profiles_for_matching(self):
-        with Session() as session:
-            profiles = session.scalars(select(SpeakerProfileRow)).all()
-
-            return [
-                {
-                    "id": profile.id,
-                    "display_name": profile.display_name,
-                    "anonymous": profile.anonymous,
-                    "samples": [
-                        {
-                            "embedding": json.loads(sample.embedding_json),
-                            "duration_seconds": sample.duration_seconds,
-                        }
-                        for sample in profile.samples
-                    ],
-                }
-                for profile in profiles
-            ]
-
-    def get_speaker_samples(self, profile_id):
-        with Session() as session:
-            profile = session.get(SpeakerProfileRow, profile_id)
-            if profile is None:
-                return None
             rows = session.scalars(
-                select(SpeakerSampleRow)
-                .where(SpeakerSampleRow.speaker_id == profile_id)
-                .order_by(SpeakerSampleRow.created_at_utc, SpeakerSampleRow.id)
+                select(SpeakerProfileRow).order_by(SpeakerProfileRow.id)
             ).all()
             return [
                 {
                     "id": row.id,
-                    "embedding": json.loads(row.embedding_json),
-                    "duration_seconds": row.duration_seconds,
+                    "name": row.name,
+                    "name_asked": row.name_asked,
+                    "conversations": row.conversations,
+                    "samples": [
+                        {
+                            "id": sample.id,
+                            "embedding": json.loads(sample.embedding_json),
+                            "duration_seconds": sample.duration_seconds,
+                        }
+                        for sample in sorted(row.samples, key=lambda s: s.id)
+                    ],
                 }
                 for row in rows
             ]
 
-    def replace_speaker_samples(
-        self,
-        profile_id,
-        remove_sample_ids,
-        new_embedding,
-        new_duration_seconds,
+    def create_speaker_profile(self, name, embedding, duration_seconds):
+        now = to_storage(now_utc())
+        with Session.begin() as session:
+            row = SpeakerProfileRow(
+                name=name,
+                name_asked=name is not None,
+                created_at_utc=now,
+                updated_at_utc=now,
+            )
+            row.samples.append(_speaker_sample(embedding, duration_seconds, now))
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def update_speaker_profile(self, profile_id, **values):
+        """Sets columns on a profile. Returns False if it doesn't exist."""
+        with Session.begin() as session:
+            result = session.execute(
+                update(SpeakerProfileRow)
+                .where(SpeakerProfileRow.id == profile_id)
+                .values(updated_at_utc=to_storage(now_utc()), **values)
+            )
+            return result.rowcount > 0
+
+    def record_speaker_conversation(self, profile_id):
+        return self.update_speaker_profile(
+            profile_id, conversations=SpeakerProfileRow.conversations + 1
+        )
+
+    def add_speaker_sample(
+        self, profile_id, embedding, duration_seconds, replace_sample_id=None
     ):
         now = to_storage(now_utc())
-
         with Session.begin() as session:
-            profile = session.get(SpeakerProfileRow, profile_id)
-
-            if profile is None:
-                return None
-
-            if remove_sample_ids:
+            row = session.get(SpeakerProfileRow, profile_id)
+            if row is None:
+                return
+            if replace_sample_id is not None:
                 session.execute(
                     delete(SpeakerSampleRow).where(
-                        SpeakerSampleRow.id.in_(remove_sample_ids)
+                        SpeakerSampleRow.id == replace_sample_id
                     )
                 )
+            row.samples.append(_speaker_sample(embedding, duration_seconds, now))
+            row.updated_at_utc = now
 
-            session.add(
-                SpeakerSampleRow(
-                    speaker_id=profile_id,
-                    embedding_json=json.dumps(new_embedding),
-                    duration_seconds=new_duration_seconds,
-                    created_at_utc=now,
-                )
+    def move_speaker_samples(self, sample_ids, profile_id):
+        with Session.begin() as session:
+            session.execute(
+                update(SpeakerSampleRow)
+                .where(SpeakerSampleRow.id.in_(sample_ids))
+                .values(speaker_id=profile_id)
             )
 
-            profile.updated_at_utc = now
-            session.flush()
-
-            sample_count = session.scalar(
-                select(func.count(SpeakerSampleRow.id)).where(
-                    SpeakerSampleRow.speaker_id == profile_id
-                )
+    def merge_speaker_profiles(self, keep_id, drop_id):
+        with Session.begin() as session:
+            keep = session.get(SpeakerProfileRow, keep_id)
+            drop = session.get(SpeakerProfileRow, drop_id)
+            if keep is None or drop is None:
+                return
+            session.execute(
+                update(SpeakerSampleRow)
+                .where(SpeakerSampleRow.speaker_id == drop_id)
+                .values(speaker_id=keep_id)
+            )
+            keep.conversations += drop.conversations
+            keep.name_asked = keep.name_asked or drop.name_asked
+            session.execute(
+                delete(SpeakerProfileRow).where(SpeakerProfileRow.id == drop_id)
             )
 
-            return {
-                "id": profile.id,
-                "display_name": profile.display_name,
-                "anonymous": bool(profile.anonymous),
-                "sample_count": sample_count,
-            }
+    def delete_speaker_samples(self, sample_ids):
+        with Session.begin() as session:
+            session.execute(
+                delete(SpeakerSampleRow).where(SpeakerSampleRow.id.in_(sample_ids))
+            )
+
+    def delete_stale_anonymous_profiles(self, older_than_utc):
+        """Voices we already asked are kept, so a "no" is remembered."""
+        with Session.begin() as session:
+            result = session.execute(
+                delete(SpeakerProfileRow).where(
+                    SpeakerProfileRow.name.is_(None),
+                    SpeakerProfileRow.name_asked.is_(False),
+                    SpeakerProfileRow.updated_at_utc < to_storage(older_than_utc),
+                )
+            )
+            return result.rowcount
+
+
+def _speaker_sample(embedding, duration_seconds, now):
+    return SpeakerSampleRow(
+        embedding_json=json.dumps([float(value) for value in embedding]),
+        duration_seconds=float(duration_seconds),
+        created_at_utc=now,
+    )

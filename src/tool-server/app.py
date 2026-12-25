@@ -1,4 +1,4 @@
-from speaker_service import SpeakerError, SpeakerService
+from speaker_service import SpeakerService
 import logging
 from flask import Flask, jsonify, request
 from config import HOST, PORT, SCHEDULER_INTERVAL_SECONDS, TOOLS_PATH
@@ -14,7 +14,10 @@ def create_app():
     class SuppressSpeechPollLogs(logging.Filter):
         def filter(self, record: logging.LogRecord) -> bool:
             message = record.getMessage()
-            return '"GET /speech/next HTTP/1.1" 200' not in message
+            return not (
+                '"GET /speech/next HTTP/1.1" 200' in message
+                or ('/audio HTTP/1.1" 200' in message)
+            )
 
     app = Flask(__name__)
     logger = logging.getLogger("werkzeug")
@@ -26,7 +29,7 @@ def create_app():
     music = MusicService()
     lights = LightService()
     service = AtlasService(repository)
-    registry = ToolRegistry(TOOLS_PATH, service, lights, music)
+    registry = ToolRegistry(TOOLS_PATH, service, lights, music, speaker_service)
     scheduler = Scheduler(repository, lights, SCHEDULER_INTERVAL_SECONDS)
 
     app.extensions["repository"] = repository
@@ -56,7 +59,9 @@ def create_app():
         if not isinstance(name, str) or not name.strip():
             return jsonify(ok=False, error="name must be a non-empty string."), 400
 
-        result = registry.run(name.strip(), arguments)
+        result = registry.run(
+            name.strip(), arguments, payload.get("speaker_session")
+        )
         app.logger.info("tool result: %s %s", name, result)
         return jsonify(result)
 
@@ -72,78 +77,39 @@ def create_app():
 
     @app.get("/speaker/profiles")
     def speaker_profiles():
-        return jsonify(speaker_service.profiles_response())
+        return jsonify(ok=True, profiles=speaker_service.list_profiles())
 
-    @app.post("/speaker/enroll")
-    def enroll_speaker():
-        try:
-            anonymous = request.form.get("anonymous", "").lower() in (
-                "true",
-                "1",
-                "yes",
-            )
-            return jsonify(
-                speaker_service.enroll_from_uploads(
-                    display_name=request.form.get("name", ""),
-                    uploads=request.files.getlist("audio"),
-                    anonymous=anonymous,
-                )
-            )
-        except SpeakerError as error:
-            return jsonify(ok=False, error=str(error)), error.status_code
-        except Exception:
-            app.logger.exception("Speaker enrollment failed.")
-            return jsonify(ok=False, error="Speaker enrollment failed."), 500
+    @app.post("/speaker/profiles/<int:profile_id>/asked")
+    def speaker_name_asked(profile_id):
+        if speaker_service.mark_name_asked(profile_id):
+            return jsonify(ok=True)
+        return jsonify(ok=False, error="Speaker profile was not found."), 404
 
-    @app.post("/speaker/<int:profile_id>/reinforce")
-    def reinforce_speaker(profile_id):
-        try:
-            result = speaker_service.reinforce_from_uploads(
-                profile_id=profile_id,
-                uploads=request.files.getlist("audio"),
-            )
-            app.logger.info("Speaker reinforcement result: %s", result)
-            return jsonify(result)
-        except SpeakerError as error:
-            return jsonify(ok=False, error=str(error)), error.status_code
-        except Exception:
-            app.logger.exception("Speaker reinforcement failed.")
-            return jsonify(ok=False, error="Speaker reinforcement failed."), 500
+    @app.post("/speaker/sessions/<session_id>/segments/<int:segment_id>/audio")
+    def speaker_audio(session_id, segment_id):
+        pcm = request.get_data()
+        if len(pcm) % 2:
+            return jsonify(ok=False, error="Audio must be 16-bit PCM."), 400
+        speaker_service.append_audio(session_id, segment_id, pcm)
+        return jsonify(ok=True)
 
-    @app.post("/speaker/identify")
-    def identify_speaker():
-        try:
-            result = speaker_service.identify_from_uploads(
-                uploads=request.files.getlist("audio"),
-            )
-            app.logger.info("Speaker identification result: %s", result)
-            return jsonify(result)
-        except SpeakerError as error:
-            return jsonify(
-                ok=False,
-                error=str(error),
-            ), error.status_code
-        except Exception:
-            app.logger.exception("Speaker identification failed.")
-            return jsonify(
-                ok=False,
-                error="Speaker identification failed.",
-            ), 500
+    @app.post("/speaker/sessions/<session_id>/identify")
+    def identify_speakers(session_id):
+        payload = request.get_json(silent=True) or {}
+        segments = payload.get("segments")
+        if not isinstance(segments, list) or not all(
+            isinstance(segment, int) for segment in segments
+        ):
+            return jsonify(ok=False, error="segments must be a list of IDs."), 400
+        result = speaker_service.identify(session_id, segments)
+        app.logger.info("speakers: %s", result["speakers"])
+        return jsonify(result)
 
-    @app.post("/speaker/<int:profile_id>/promote")
-    def promote_speaker(profile_id):
-        try:
-            result = speaker_service.promote(
-                profile_id=profile_id,
-                name=request.form.get("name", ""),
-            )
-            app.logger.info("Speaker promotion result: %s", result)
-            return jsonify(ok=True, profile=result)
-        except SpeakerError as error:
-            return jsonify(ok=False, error=str(error)), error.status_code
-        except Exception:
-            app.logger.exception("Speaker promotion failed.")
-            return jsonify(ok=False, error="Speaker promotion failed."), 500
+    @app.post("/speaker/sessions/<session_id>/end")
+    def end_speaker_session(session_id):
+        result = speaker_service.end_session(session_id)
+        app.logger.info("speaker learning: %s", result)
+        return jsonify(result)
 
     @app.errorhandler(404)
     def not_found(_):

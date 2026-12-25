@@ -7,14 +7,9 @@ extension VoiceAssistant {
 
     /// Stops `turn` for good: it can no longer speak, run tools, or commit.
     func supersede(_ turn: TurnContext) {
-        let unspokenProactive =
-            turn.kind == .proactive && !turn.utteranceStarted && !turn.finished
         turn.cancel()
         if activeTurn === turn {
             activeTurn = nil
-        }
-        if unspokenProactive {
-            speakerEnrollment.rescheduleNameRequest()
         }
     }
 
@@ -212,8 +207,15 @@ extension VoiceAssistant {
         }
         lock.withLock { attempt.logHandle = logHandle }
 
-        let speakerResponse = await identifySpeaker(speech)
-        let speakerIdentity = speakerResponse?.identity
+        let speakers = await identifySpeakers(in: turn)
+        if let logHandle {
+            let vad = segments.reduce(into: Data()) { $0.append($1.vad) }
+            PersistentLog.saveSpeakers(
+                logHandle,
+                report: speakers,
+                vad: STTInput(pcm: vad, sampleRate: speech.sampleRate)
+            )
+        }
 
         // Everything below has side effects: wait out any hold first.
         try await whenReleased(attempt) {}
@@ -227,33 +229,6 @@ extension VoiceAssistant {
         }
 
         let preparation = lock.withLock { turn.preparation }
-
-        if preparation.nameInstruction != nil || speakerEnrollment.isAwaitingName {
-            let instruction: String
-            if let resolved = preparation.nameInstruction {
-                instruction = resolved
-            } else {
-                instruction = await speakerEnrollment.resolveNameResponse(userText: userText)
-                lock.withLock { turn.preparation.nameInstruction = instruction }
-            }
-            try await generate(
-                attempt,
-                userText: userText,
-                speakerInstruction: nil,
-                trailingInstructions: trailingInstructions + [instruction],
-                playThinkingFiller: false
-            )
-            return
-        }
-
-        var shouldRequestName = preparation.shouldRequestName
-        if !preparation.enrollmentDone {
-            shouldRequestName = await enrollSpeaker(speech, response: speakerResponse)
-            lock.withLock {
-                turn.preparation.enrollmentDone = true
-                turn.preparation.shouldRequestName = shouldRequestName
-            }
-        }
 
         let activeReminder = await notificationCoordinator?
             .acknowledgementEligibleReminderSnapshot()
@@ -270,7 +245,6 @@ extension VoiceAssistant {
             lock.withLock { turn.preparation.acknowledgedReminder = acknowledgedReminder }
         }
 
-        let speakerInstruction = speakerContextInstruction(for: speakerIdentity)
         let endAfterSpeech: @Sendable () async -> Void = { [weak self] in
             self?.scheduleConversationEndAfterSpeech()
         }
@@ -279,7 +253,7 @@ extension VoiceAssistant {
             try await generate(
                 attempt,
                 userText: userText,
-                speakerInstruction: speakerInstruction,
+                speakers: speakers,
                 trailingInstructions: trailingInstructions + [SystemPrompts.farewellInstruction],
                 playThinkingFiller: false,
                 onCompletion: endAfterSpeech
@@ -295,16 +269,16 @@ extension VoiceAssistant {
                     : SystemPrompts.conversationClosingInstruction
             )
             onCompletion = endAfterSpeech
-        } else if shouldRequestName || speakerEnrollment.hasPendingNameRequest {
+        } else if let profileID = speakers?.askNameProfileID {
             onCompletion = { [weak self] in
-                await self?.speakNameRequestFollowUp()
+                self?.lock.withLock { self?.pendingNameQuestion = profileID }
             }
         }
 
         try await generate(
             attempt,
             userText: evaluation.requestRemainder ?? userText,
-            speakerInstruction: speakerInstruction,
+            speakers: speakers,
             trailingInstructions: trailingInstructions,
             playThinkingFiller: settings.playThinkingFillers && !wakeOnly
                 && turn.lastVoided == nil,
@@ -312,62 +286,24 @@ extension VoiceAssistant {
         )
     }
 
-    private func identifySpeaker(_ speech: STTInput) async -> SpeakerIdentificationResponse? {
-        guard let wavURL = try? writeTemporaryWAV(pcm: speech.pcm, sampleRate: speech.sampleRate)
-        else {
+    private func identifySpeakers(in turn: PendingUserTurn) async -> SpeakerReport? {
+        let (streams, sessionID) = lock.withLock { (turn.speakerStreams, speakerSessionID) }
+        do {
+            let report = try await timed("Speaker ID") {
+                for stream in streams {
+                    await stream.finish()
+                }
+                return try await speakerClient.identify(
+                    sessionID: sessionID, segmentIDs: streams.map(\.segmentID))
+            }
+            Log.speaker(
+                report.speakers.map { "\($0.label) (\($0.confidence))" }
+                    .joined(separator: ", "))
+            return report
+        } catch {
+            Log.speaker("identify failed: \(error.localizedDescription)")
             return nil
         }
-        defer {
-            try? FileManager.default.removeItem(at: wavURL)
-        }
-
-        let response: SpeakerIdentificationResponse?
-        do {
-            response = try await timed("Speaker ID") {
-                try await speakerClient.identify(wavURL)
-            }
-        } catch {
-            Log.speaker("identify request failed: \(error.localizedDescription)")
-            response = nil
-        }
-
-        if let identity = response?.identity {
-            Log.speaker(
-                "known: \(identity.displayName) "
-                    + "(similarity=\(String(format: "%.3f", identity.similarity)))"
-            )
-        } else if let response {
-            Log.speaker(
-                "status=\(response.status.rawValue) "
-                    + "similarity="
-                    + "\(response.similarity.map { String(format: "%.3f", $0) } ?? "n/a") "
-                    + "duration="
-                    + "\(response.durationSeconds.map { String(format: "%.2f", $0) } ?? "n/a")s"
-            )
-        } else {
-            Log.speaker("identify unavailable this turn")
-        }
-        return response
-    }
-
-    /// Feeds the turn's audio to enrollment. Returns whether to ask for the
-    /// speaker's name after replying.
-    private func enrollSpeaker(
-        _ speech: STTInput,
-        response: SpeakerIdentificationResponse?
-    ) async -> Bool {
-        guard let response,
-            let wavURL = try? writeTemporaryWAV(pcm: speech.pcm, sampleRate: speech.sampleRate)
-        else {
-            return false
-        }
-        defer {
-            try? FileManager.default.removeItem(at: wavURL)
-        }
-        return await speakerEnrollment.processTurnResult(
-            speakerResponse: response,
-            wavURL: wavURL
-        )
     }
 
     // MARK: - Generation
@@ -376,9 +312,8 @@ extension VoiceAssistant {
     func generate(
         _ attempt: TurnContext,
         userText: String,
-        speakerInstruction: String?,
+        speakers: SpeakerReport?,
         trailingInstructions: [String],
-        persistAssistantReply: Bool = true,
         purpose: PlaybackPurpose = .response,
         playThinkingFiller: Bool,
         onCompletion: (@Sendable () async -> Void)? = nil
@@ -393,7 +328,7 @@ extension VoiceAssistant {
         let streamed = try await streamLLM(
             userText,
             turn: attempt,
-            speakerInstruction: speakerInstruction,
+            speakers: speakers,
             trailingInstructions: trailingInstructions,
             purpose: purpose
         )
@@ -412,7 +347,7 @@ extension VoiceAssistant {
             }
         }
 
-        try await commit(attempt, result: result, persistAssistantReply: persistAssistantReply)
+        try await commit(attempt, result: result)
 
         if let logHandle = lock.withLock({ attempt.logHandle }) {
             PersistentLog.saveResponse(
@@ -433,20 +368,15 @@ extension VoiceAssistant {
     /// on hold.
     private func commit(
         _ attempt: TurnContext,
-        result: ConversationResult,
-        persistAssistantReply: Bool
+        result: ConversationResult
     ) async throws {
         try await whenReleased(attempt) {
-            var updated = result.finalMessages
+            let updated = result.finalMessages
             var replyIndex: Int?
             if let last = updated.last, last.role == "assistant",
                 (last.toolCalls ?? []).isEmpty
             {
-                if persistAssistantReply {
-                    replyIndex = updated.count - 1
-                } else {
-                    updated.removeLast()
-                }
+                replyIndex = updated.count - 1
             }
             history = updated
             let trimmed = trimHistory()
@@ -513,69 +443,38 @@ extension VoiceAssistant {
 
     // MARK: - Proactive turns
 
-    func speakNameRequestFollowUp() async {
-        guard !hasActiveUserTurn() else {
-            speakerEnrollment.rescheduleNameRequest()
-            return
-        }
-        guard speakerEnrollment.beginNameRequest() else {
-            return
-        }
-
-        let started = lock.withLock { () -> Bool in
-            guard state != .recording, pendingTurn == nil else {
-                return false
+    /// Asks a familiar voice for a name, once ever. Counts as asked as soon as
+    /// the question starts playing, and joins the history then, so the answer
+    /// is just the next user turn. Call under the lock.
+    func askForName(profileID: Int) {
+        let attempt = TurnContext(id: nextTurnID, kind: .proactive)
+        nextTurnID += 1
+        attempt.onUtteranceStarted = { [weak self, speakerClient] in
+            self?.history.append(Message(role: "assistant", content: Config.nameQuestion))
+            self?.trimHistory()
+            Task {
+                do {
+                    try await speakerClient.markNameAsked(profileID: profileID)
+                } catch {
+                    Log.speaker("marking as asked failed: \(error.localizedDescription)")
+                }
             }
-            let attempt = TurnContext(id: nextTurnID, kind: .proactive)
-            nextTurnID += 1
-            // Usually the turn that asked for this follow-up, which has
-            // already committed; it has nothing left to do.
-            activeTurn = attempt
-            if state == .listening {
-                state = .processing
-            }
-            attempt.task = Task { [weak self] in
-                await self?.runProactiveAttempt(attempt)
-            }
-            return true
         }
-        if !started {
-            speakerEnrollment.rescheduleNameRequest()
+        activeTurn = attempt
+        state = .processing
+        attempt.task = Task { [weak self] in
+            await self?.speakNameQuestion(attempt)
         }
     }
 
-    private func runProactiveAttempt(_ attempt: TurnContext) async {
+    private func speakNameQuestion(_ attempt: TurnContext) async {
         do {
-            // No user utterance exists, so the synthetic user message carries
-            // the context and the instruction rides trailing.
-            try await generate(
-                attempt,
-                userText: "(Proactive turn; the user has not spoken.)",
-                speakerInstruction: nil,
-                trailingInstructions: [SystemPrompts.speakerNameRequestInstruction],
-                persistAssistantReply: false,
-                purpose: .proactive,
-                playThinkingFiller: false
-            )
+            try await speak(Config.nameQuestion, purpose: .proactive, turn: attempt)
+            Log.transcript("Atlas: " + Config.nameQuestion)
         } catch is CancellationError {
         } catch {
-            if isCurrentTurn(attempt) {
-                Log.system("\n[pipeline error] " + error.localizedDescription)
-            }
+            Log.system("\n[pipeline error] " + error.localizedDescription)
         }
         settleAttempt(attempt)
-    }
-
-    func speakerContextInstruction(
-        for speaker: SpeakerIdentity?
-    ) -> String? {
-        guard let speaker, !speaker.anonymous else {
-            return nil
-        }
-        return SystemPrompts.speakerContextInstruction
-            .replacingOccurrences(
-                of: "{SPEAKER_NAME}",
-                with: speaker.displayName
-            )
     }
 }

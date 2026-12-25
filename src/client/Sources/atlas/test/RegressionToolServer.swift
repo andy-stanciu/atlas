@@ -3,6 +3,7 @@ import Foundation
 actor RegressionToolServer: ToolServing {
     private let tools: [ToolDefinition]
     private var recordedCalls: [ToolCall] = []
+    private var results: [String: String] = [:]
 
     init(tools: [ToolDefinition]) {
         self.tools = tools
@@ -12,13 +13,14 @@ actor RegressionToolServer: ToolServing {
         tools
     }
 
-    func runTool(_ call: ToolCall) async throws -> String {
+    func runTool(_ call: ToolCall, speakerSession: String?) async throws -> String {
         recordedCalls.append(call)
         return result(for: call)
     }
 
-    func reset() {
+    func reset(results: [String: String] = [:]) {
         recordedCalls = []
+        self.results = results
     }
 
     func calls() -> [ToolCall] {
@@ -26,6 +28,9 @@ actor RegressionToolServer: ToolServing {
     }
 
     private func result(for call: ToolCall) -> String {
+        if let result = results[call.function.name] {
+            return result
+        }
         switch call.function.name {
         case "get_current_datetime":
             return #"{"ok":true,"current_datetime":{"date":"2026-08-03","day_of_week":"Monday","time":"2:24 PM"}}"#
@@ -49,14 +54,7 @@ actor RegressionToolServer: ToolServing {
             return #"{"ok":true,"cancelled":true}"#
 
         case "address_reminder":
-            let acknowledged: Bool = {
-                if case .bool(let value) = call.function.arguments["acknowledged"] {
-                    return value
-                }
-                return false
-            }()
-            let status = acknowledged ? "acknowledged" : "still_active"
-            return #"{"ok":true,"status":"\#(status)"}"#
+            return #"{"ok":true,"reminder_id":1,"status":"acknowledged"}"#
 
         case "schedule_sequence":
             return #"{"ok":true,"id":201}"#
@@ -89,6 +87,13 @@ actor RegressionToolServer: ToolServing {
 
         case "music_status":
             return #"{"ok":true,"playing":true,"track":"Test Song","artist":"Test Artist","album":"Test Album","position_seconds":30,"duration_seconds":180,"volume":50}"#
+
+        case "set_user_name":
+            let name = stringArgument("name", from: call) ?? "unknown"
+            return #"{"ok":true,"status":"named","name":"\#(name)"}"#
+
+        case "forget_user_name":
+            return #"{"ok":true,"status":"forgotten","old_name":"Andy"}"#
 
         default:
             return #"{"ok":false,"error":"Unknown regression tool: \#(call.function.name)"}"#

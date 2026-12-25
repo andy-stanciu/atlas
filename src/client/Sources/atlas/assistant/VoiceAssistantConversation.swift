@@ -26,6 +26,7 @@ extension VoiceAssistant {
         lock.withLock {
             shouldEndConversationAfterSpeech = false
             conversationActive = true
+            speakerSessionID = UUID().uuidString
             conversationTimeoutWorkItem?.cancel()
             conversationTimeoutWorkItem = nil
 
@@ -73,6 +74,7 @@ extension VoiceAssistant {
     }
 
     func endConversation() {
+        var endedSpeakerSession: String?
         let didEnd = lock.withLock { () -> Bool in
             guard conversationActive else {
                 return false
@@ -89,17 +91,38 @@ extension VoiceAssistant {
 
             abandonTurns()
             pendingInterruptionNote = nil
+            pendingNameQuestion = nil
+            endedSpeakerSession = speakerSessionID
+            speakerSessionID = UUID().uuidString
 
             return true
         }
 
         if didEnd {
             LLMPrefixStability.reset()
+            if let endedSpeakerSession {
+                endSpeakerSession(endedSpeakerSession)
+            }
             PersistentLog.endConversation()
             clearTools()
             soundEffects.play("shutdown")
             Log.blank()
             Log.system("Atlas conversation ended. Say “Hey Atlas” to start again.")
+        }
+    }
+
+    /// The server learns voices from the finished conversation.
+    private func endSpeakerSession(_ sessionID: String) {
+        let folder = PersistentLog.conversationFolder
+        Task { [speakerClient] in
+            do {
+                let report = try await speakerClient.endSession(sessionID)
+                if let folder {
+                    PersistentLog.saveSpeakerLearning(report, in: folder)
+                }
+            } catch {
+                Log.speaker("ending the session failed: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -135,6 +158,7 @@ extension VoiceAssistant {
             abandonTurns()
             shouldEndConversationAfterSpeech = false
             recording = Data()
+            recordingVAD = Data()
             speechFrames = 0
             silenceFrames = 0
             clearPreRoll()

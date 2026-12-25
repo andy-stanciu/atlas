@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,16 +35,39 @@ SCHEDULER_INTERVAL_SECONDS = 0.5
 
 SPEAKER_MODEL_NAME = "speechbrain/spkrec-ecapa-voxceleb"
 SPEAKER_MODEL_DIR = ROOT / "data" / "speaker_model"
-SPEAKER_IDENTIFY_MIN_SECONDS = 1.5
-SPEAKER_ENROLLMENT_MIN_SECONDS = 3.0
-SPEAKER_REINFORCE_MIN_SECONDS = 3.0
 SPEAKER_MAX_SAMPLES = 10
-
-# similarity thresholds
-SPEAKER_REVIEW_THRESHOLD = 0.35
-SPEAKER_KNOWN_THRESHOLD = 0.50
-SPEAKER_REINFORCE_THRESHOLD = 0.60
-SPEAKER_REDUNDANCY_THRESHOLD = 0.90
+SPEAKER_SESSION_IDLE_SECONDS = 10 * 60
 
 SPEAKER_ANONYMOUS_GC_INTERVAL_SECONDS = 24 * 60 * 60
-SPEAKER_ANONYMOUS_ASK_CADENCE = 3
+
+
+# Similarities are cosine similarities. Use speaker_replay.py to try other values.
+@dataclass(frozen=True)
+class SpeakerSettings:
+    # What counts as speech within a recording
+    speech_level_floor: float = 0.01
+    speech_level_ratio: float = 0.15
+    speech_hangover_frames: int = 5
+
+    # Sorting short windows into voices
+    window_seconds: float = 2.0
+    hop_seconds: float = 1.0
+    min_window_seconds: float = 0.5
+    same_voice: float = 0.30
+    new_voice: float = 0.25
+    voice_margin: float = 0.10
+    switch_margin: float = 0.15
+    new_voice_windows: int = 2
+
+    # Matching a voice's pooled audio to a profile
+    pooled_seconds: float = 10.0
+    confident: float = 0.50
+    tentative: float = 0.35
+    profile_margin: float = 0.08
+
+    # Naming and learning
+    min_naming_seconds: float = 1.5
+    min_learning_seconds: float = 4.0
+    min_coherence: float = 0.30
+    redundant: float = 0.90
+    familiar_conversations: int = 2

@@ -1,481 +1,601 @@
 import re
-from dataclasses import dataclass
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Iterable
+import threading
+import time
+from dataclasses import asdict, dataclass, field
 
-import torch
-import torch.nn.functional as F
-import torchaudio
-import uuid
-from speechbrain.inference.speaker import EncoderClassifier
-from werkzeug.datastructures import FileStorage
+import numpy as np
 
 from config import (
-    SPEAKER_ANONYMOUS_ASK_CADENCE,
-    SPEAKER_KNOWN_THRESHOLD,
     SPEAKER_MAX_SAMPLES,
-    SPEAKER_IDENTIFY_MIN_SECONDS,
-    SPEAKER_ENROLLMENT_MIN_SECONDS,
-    SPEAKER_REINFORCE_MIN_SECONDS,
     SPEAKER_MODEL_DIR,
     SPEAKER_MODEL_NAME,
-    SPEAKER_REDUNDANCY_THRESHOLD,
-    SPEAKER_REINFORCE_THRESHOLD,
-    SPEAKER_REVIEW_THRESHOLD,
+    SPEAKER_SESSION_IDLE_SECONDS,
+    SpeakerSettings,
 )
 from repository import Repository
+from speaker_voices import SAMPLE_RATE, Voice, VoiceTracker, cosine, normalize
+from time_utils import ValidationError
+
+GUEST = "Guest"
+MAX_NAME_LENGTH = 40
 
 
-TARGET_SAMPLE_RATE = 16_000
+def load_embedder(model_name=SPEAKER_MODEL_NAME, model_dir=SPEAKER_MODEL_DIR):
+    import torch
+    from speechbrain.inference.speaker import EncoderClassifier
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    classifier = EncoderClassifier.from_hparams(
+        source=model_name,
+        savedir=str(model_dir),
+        run_opts={"device": "cpu"},
+    )
+
+    def embed(samples):
+        with torch.inference_mode():
+            waveform = torch.from_numpy(np.array(samples, dtype=np.float32))
+            embedding = classifier.encode_batch(waveform.unsqueeze(0))
+        return normalize(embedding.squeeze().cpu().numpy())
+
+    return embed
 
 
-class SpeakerError(ValueError):
-    status_code = 400
-
-
-class SpeakerAudioError(SpeakerError):
-    status_code = 422
-
-
-class SpeakerNotFoundError(SpeakerError):
-    status_code = 404
-
-
-class SpeakerAlreadyEnrolledError(SpeakerError):
-    status_code = 409
-
-
-@dataclass(frozen=True)
-class EmbeddedAudio:
-    embedding: list[float]
-    duration_seconds: float
-
-
-@dataclass(frozen=True)
-class SpeakerMatch:
-    status: str
-    profile_id: int | None
-    display_name: str | None
-    similarity: float | None
-    duration_seconds: float
-    anonymous: bool = False
+@dataclass
+class SpeakerSession:
+    tracker: VoiceTracker
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    last_used: float = field(default_factory=time.monotonic)
+    # Voices in the latest turn, most speech first.
+    turn: list[Voice] = field(default_factory=list)
+    # Voices per name, in order of appearance, so "Andy #2" stays Andy #2.
+    label_order: dict[str, list[Voice]] = field(default_factory=dict)
+    # Times a name tool couldn't tell who was talking.
+    unclear: int = 0
 
 
 class SpeakerService:
-    def __init__(
-        self,
-        repository: Repository,
-        model_name: str = SPEAKER_MODEL_NAME,
-    ):
+    def __init__(self, repository: Repository, embed=None, settings=None):
         self.repository = repository
-        self.model_name = model_name
+        self.settings = settings or SpeakerSettings()
+        self.embed = embed or load_embedder()
+        self.sessions: dict[str, SpeakerSession] = {}
+        self.sessions_lock = threading.Lock()
 
-        SPEAKER_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    # Sessions
 
-        self.classifier = EncoderClassifier.from_hparams(
-            source=model_name,
-            savedir=str(SPEAKER_MODEL_DIR),
-            run_opts={"device": "cpu"},
+    def append_audio(self, session_id, segment_id, pcm):
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32_768
+        session = self._session(session_id)
+        with session.lock:
+            session.tracker.append(segment_id, samples)
+
+    def identify(self, session_id, segment_ids):
+        """Who is speaking in a turn made of these segments."""
+        session = self._session(session_id)
+        with session.lock:
+            tracker = session.tracker
+            spoken, unknown_seconds = tracker.claim(segment_ids)
+            present = [
+                voice
+                for position, (voice, _) in enumerate(spoken)
+                if position == 0
+                or any(
+                    window.voice is voice and window.clean
+                    for segment_id in segment_ids
+                    if segment_id in tracker.segments
+                    for window in tracker.segments[segment_id].windows
+                )
+            ]
+            if not present and unknown_seconds == 0 and tracker.current:
+                present = [tracker.current]
+
+            profiles = self.repository.speaker_profiles()
+            for voice in present:
+                self._match(session, voice, profiles)
+            present = self._merge_same_person(session, present)
+            session.turn = present
+
+            speakers = self._describe(session, profiles)
+            if not speakers and unknown_seconds > 0:
+                speakers = [
+                    {"label": GUEST, "name": None, "confidence": "unknown", "profile_id": None}
+                ]
+            return {
+                "ok": True,
+                "speakers": speakers,
+                "ask_name_profile_id": self._profile_to_ask(
+                    present, unknown_seconds, profiles
+                ),
+                "debug": self._debug(session, segment_ids, spoken, unknown_seconds),
+            }
+
+    def end_session(self, session_id):
+        """The conversation is over: learn from it."""
+        with self.sessions_lock:
+            session = self.sessions.pop(session_id, None)
+        if session is None:
+            return {"ok": True, "voices": []}
+        with session.lock:
+            return {
+                "ok": True,
+                "voices": [self._learn(session, v) for v in session.tracker.voices],
+                "merged_profiles": self._merge_split_profiles(),
+            }
+
+    def mark_name_asked(self, profile_id):
+        return self.repository.update_speaker_profile(profile_id, name_asked=True)
+
+    def list_profiles(self):
+        return [
+            {
+                **{k: v for k, v in profile.items() if k != "samples"},
+                "samples": len(profile["samples"]),
+            }
+            for profile in self.repository.speaker_profiles()
+        ]
+
+    def _session(self, session_id):
+        now = time.monotonic()
+        with self.sessions_lock:
+            for key, session in list(self.sessions.items()):
+                if now - session.last_used > SPEAKER_SESSION_IDLE_SECONDS:
+                    del self.sessions[key]
+            session = self.sessions.get(session_id)
+            if session is None:
+                session = SpeakerSession(VoiceTracker(self.embed, self.settings))
+                self.sessions[session_id] = session
+            session.last_used = now
+            return session
+
+    # Matching voices to profiles
+
+    def _voice_embedding(self, session, voice):
+        # Several short clips together say a lot more than any one of them, so
+        # use them for matching until there's enough clean speech.
+        for clean_only in (True, False):
+            audio = session.tracker.audio_of(
+                voice, self.settings.pooled_seconds, clean_only
+            )
+            if len(audio) >= self.settings.window_seconds * SAMPLE_RATE:
+                return self.embed(audio), len(audio) / SAMPLE_RATE
+        return voice.centroid, sum(w.seconds for w in voice.windows)
+
+    def _match(self, session, voice, profiles):
+        embedding, seconds = self._voice_embedding(session, voice)
+        voice.embedding = embedding
+        voice.pooled_seconds = seconds
+        ranked = sorted(
+            (
+                (cosine(embedding, _profile_centroid(profile)), profile)
+                for profile in profiles
+                if profile["samples"]
+            ),
+            key=lambda item: -item[0],
         )
+        voice.scores = [
+            {"profile_id": p["id"], "name": p["name"], "score": round(s, 3)}
+            for s, p in ranked
+        ]
+        by_id = {p["id"]: score for score, p in ranked}
+        if voice.pinned:
+            voice.score = by_id.get(voice.profile_id)
+            return
 
-    def profiles_response(self) -> dict:
-        return {
-            "ok": True,
-            "profiles": self.list_profiles(),
+        taken = {
+            other.profile_id
+            for other in session.tracker.voices
+            if other is not voice and other.confidence == "confident"
         }
+        profile, score, confidence = None, None, "unknown"
+        if ranked:
+            score, best = ranked[0]
+            rival = next(
+                (s for s, p in ranked[1:] if not _same_name(p["name"], best["name"])),
+                -1.0,
+            )
+            if (
+                score >= self.settings.confident
+                and score - rival >= self.settings.profile_margin
+            ):
+                profile, confidence = best, "confident"
+            else:
+                # Someone else in the room is already known to be this person.
+                candidates = [(s, p) for s, p in ranked if p["id"] not in taken]
+                if candidates and candidates[0][0] >= self.settings.tentative:
+                    score, profile = candidates[0]
+                    confidence = "tentative"
 
-    def enroll_from_uploads(
-        self,
-        display_name: str,
-        uploads: Iterable[FileStorage],
-        anonymous: bool = False,
-    ) -> dict:
-        audio_paths = self._save_uploads(uploads)
+        # Don't let one weaker reading undo a confident match.
+        if (
+            voice.confidence == "confident"
+            and confidence != "confident"
+            and by_id.get(voice.profile_id, -1.0) >= self.settings.tentative
+        ):
+            voice.score = by_id[voice.profile_id]
+            return
 
-        try:
-            if not audio_paths:
-                raise SpeakerError(
-                    "Provide at least one WAV file in multipart field 'audio'."
-                )
+        voice.profile_id = profile["id"] if profile else None
+        voice.confidence = confidence
+        voice.score = score
 
-            profile = self.enroll(display_name, audio_paths, anonymous=anonymous)
+    def _merge_same_person(self, session, present):
+        kept = []
+        for voice in present:
+            twin = next(
+                (
+                    other
+                    for other in session.tracker.voices
+                    if other is not voice
+                    and voice.profile_id is not None
+                    and other.profile_id == voice.profile_id
+                    and other.confidence == voice.confidence == "confident"
+                ),
+                None,
+            )
+            if twin is not None:
+                session.tracker.merge(twin, voice)
+                for voices in session.label_order.values():
+                    if voice in voices:
+                        voices.remove(voice)
+                voice = twin
+            if voice not in kept:
+                kept.append(voice)
+        return kept
 
-            return {
-                "ok": True,
-                "profile": profile,
-            }
-        finally:
-            self._delete_temporary_files(audio_paths)
+    def _profile_to_ask(self, present, unknown_seconds, profiles):
+        if len(present) != 1 or unknown_seconds > 0:
+            return None
+        voice = present[0]
+        profile = _find(profiles, voice.profile_id)
+        if (
+            voice.confidence != "confident"
+            or profile is None
+            or profile["name"] is not None
+            or profile["name_asked"]
+            or profile["conversations"] < self.settings.familiar_conversations
+        ):
+            return None
+        return profile["id"]
 
-    def normalized_speaker_name(self, name: str) -> str:
-        normalized = re.sub(r"\s+", " ", name.strip().lower())
+    # Labels
 
-        if not normalized:
-            raise SpeakerError("The speaker name must contain letters or numbers.")
+    def _describe(self, session, profiles):
+        entries = []
+        for voice in session.turn:
+            profile = _find(profiles, voice.profile_id)
+            entries.append((voice, profile["name"] if profile else None))
 
-        return normalized
-
-    def identify_from_uploads(
-        self,
-        uploads: Iterable[FileStorage],
-    ) -> dict:
-        audio_paths = self._save_uploads(uploads)
-
-        try:
-            if len(audio_paths) != 1:
-                raise SpeakerError(
-                    "Provide exactly one WAV file in multipart field 'audio'."
-                )
-
-            match = self.identify(audio_paths[0])
-
-            return {
-                "ok": True,
-                "status": match.status,
-                "profile_id": match.profile_id,
-                "display_name": match.display_name,
-                "similarity": match.similarity,
-                "anonymous": bool(match.anonymous),
-                "duration_seconds": round(match.duration_seconds, 3),
-            }
-        finally:
-            self._delete_temporary_files(audio_paths)
-
-    def profile_id_for_name(self, name: str) -> str:
-        profile_id = re.sub(
-            r"[^a-z0-9]+",
-            "-",
-            name.strip().lower(),
-        ).strip("-")
-
-        if not profile_id:
-            raise SpeakerError("The speaker name must contain letters or numbers.")
-
-        return profile_id
-
-    def enroll(
-        self,
-        display_name: str,
-        audio_paths: list[Path],
-        anonymous: bool = False,
-    ) -> dict:
-        if not audio_paths:
-            raise SpeakerError("Provide at least one audio file.")
-
-        embedded = [self.embed_file(path) for path in audio_paths]
-
-        for sample in embedded:
-            if sample.duration_seconds < SPEAKER_ENROLLMENT_MIN_SECONDS:
-                raise SpeakerAudioError(
-                    "Each enrollment clip must be at least "
-                    f"{SPEAKER_ENROLLMENT_MIN_SECONDS:g} seconds "
-                    f"(got {sample.duration_seconds:.2f}s)."
-                )
-
-        if anonymous:
-            display_name = "Anonymous User"
-            normalized_name = f"anonymous-user-{uuid.uuid4().hex[:12]}"
-        else:
-            display_name = display_name.strip()
-            if not display_name:
-                raise SpeakerError("Provide a non-empty speaker name.")
-            normalized_name = self.normalized_speaker_name(display_name)
-
-        profile = self.repository.create_speaker_profile(
-            display_name=display_name,
-            normalized_name=normalized_name,
-            samples=[
+        bases = [name or GUEST for _, name in entries]
+        speakers = []
+        for (voice, name), base in zip(entries, bases):
+            order = session.label_order.setdefault(base.casefold(), [])
+            if voice not in order:
+                order.append(voice)
+            shared = sum(_same_name(base, other) for other in bases) > 1
+            speakers.append(
                 {
-                    "embedding": sample.embedding,
-                    "duration_seconds": sample.duration_seconds,
+                    "label": f"{base} #{order.index(voice) + 1}" if shared else base,
+                    "name": name,
+                    "confidence": voice.confidence,
+                    "profile_id": voice.profile_id,
                 }
-                for sample in embedded
-            ],
-            max_samples=SPEAKER_MAX_SAMPLES,
-            anonymous=anonymous,
+            )
+        return speakers
+
+    # Tools
+
+    def set_user_name(self, arguments, session_id):
+        name = _clean_name(arguments.get("name"))
+        session, voice, problem = self._tool_speaker(session_id, "set_user_name")
+        if problem:
+            return problem
+
+        with session.lock:
+            profiles = self.repository.speaker_profiles()
+            self._match(session, voice, profiles)
+            current = _find(profiles, voice.profile_id)
+            scores = {entry["profile_id"]: entry["score"] for entry in voice.scores}
+
+            if current and _same_name(current["name"], name):
+                self._pin(voice, current["id"])
+                self.repository.update_speaker_profile(current["id"], name=name)
+                return {"ok": True, "status": "already_named", "name": name}
+
+            namesake = max(
+                (p for p in profiles if _same_name(p["name"], name) and p["id"] in scores),
+                key=lambda p: scores[p["id"]],
+                default=None,
+            )
+            if namesake and self._voice_fits(voice, current, scores, namesake):
+                self._link(voice, current, namesake)
+                return {"ok": True, "status": "linked_to_existing", "name": name}
+
+            if voice.confidence == "confident" and current:
+                self.repository.update_speaker_profile(
+                    current["id"], name=name, name_asked=True
+                )
+                self._pin(voice, current["id"])
+                if current["name"] is None:
+                    return {"ok": True, "status": "named", "name": name}
+                return {
+                    "ok": True,
+                    "status": "renamed",
+                    "name": name,
+                    "old_name": current["name"],
+                }
+
+            if (
+                voice.confidence == "tentative"
+                or voice.pooled_seconds < self.settings.min_naming_seconds
+            ):
+                return self._speaker_unclear(session, "set_user_name")
+
+            profile_id = self.repository.create_speaker_profile(
+                name, voice.embedding, voice.pooled_seconds
+            )
+            self._pin(voice, profile_id)
+            return {"ok": True, "status": "named", "name": name}
+
+    def forget_user_name(self, session_id):
+        session, voice, problem = self._tool_speaker(session_id, "forget_user_name")
+        if problem:
+            return problem
+
+        with session.lock:
+            profile = _find(self.repository.speaker_profiles(), voice.profile_id)
+            if profile is None or profile["name"] is None:
+                return {"ok": True, "status": "no_name_saved"}
+            if voice.confidence != "confident":
+                return self._speaker_unclear(session, "forget_user_name")
+            self.repository.update_speaker_profile(
+                profile["id"], name=None, name_asked=True
+            )
+            self._pin(voice, profile["id"])
+            return {"ok": True, "status": "forgotten", "old_name": profile["name"]}
+
+    def _tool_speaker(self, session_id, tool):
+        """The one person who's talking, or why there isn't one."""
+        with self.sessions_lock:
+            session = self.sessions.get(session_id)
+        if session is None:
+            return None, None, _failure("no_speaker", "Their voice was not heard.", tool)
+        if not session.turn:
+            return None, None, self._speaker_unclear(session, tool)
+        if len(session.turn) > 1:
+            return (
+                None,
+                None,
+                _failure(
+                    "multiple_speakers",
+                    "Several people were talking. Ask that person to say it "
+                    "again on their own.",
+                    tool,
+                ),
+            )
+        return session, session.turn[0], None
+
+    def _speaker_unclear(self, session, tool):
+        session.unclear += 1
+        if session.unclear > 1:
+            return {
+                "ok": False,
+                "status": "speaker_unclear",
+                "error": (
+                    "Nothing was changed because their voice is still not clear "
+                    "enough. Do not retry. Tell them you could not save it this "
+                    "time and they can try again later."
+                ),
+            }
+        return _failure(
+            "speaker_unclear",
+            "Their voice was not clear enough. Ask them to say it again in a "
+            "full sentence.",
+            tool,
         )
+
+    def _voice_fits(self, voice, current, scores, namesake):
+        score = scores[namesake["id"]]
+        if score < self.settings.tentative:
+            return False
+        if current is None or voice.confidence != "confident":
+            return True
+        if score >= self.settings.confident:
+            return True
+        return score >= scores.get(current["id"], 0.0) - self.settings.switch_margin
+
+    def _link(self, voice, current, namesake):
+        """The voice belongs to `namesake`, not `current`."""
+        if current and voice.confidence == "confident":
+            if current["name"] is None:
+                self._merge_profiles(namesake, current)
+            else:
+                self._return_misfiled_samples(current, namesake)
+        self._pin(voice, namesake["id"])
+
+    def _return_misfiled_samples(self, source, target):
+        target_centroid = _profile_centroid(target)
+        misfiled = []
+        for sample in source["samples"]:
+            rest = [s for s in source["samples"] if s is not sample]
+            if not rest:
+                continue
+            own = _centroid(rest)
+            embedding = np.array(sample["embedding"])
+            if cosine(embedding, target_centroid) > cosine(embedding, own):
+                misfiled.append(sample["id"])
+        if misfiled and len(misfiled) < len(source["samples"]):
+            self.repository.move_speaker_samples(misfiled, target["id"])
+
+    def _pin(self, voice, profile_id):
+        voice.profile_id = profile_id
+        voice.confidence = "confident"
+        voice.pinned = True
+
+    # Learning
+
+    def _learn(self, session, voice):
+        report = {
+            "voice": voice.index,
+            "windows": len(voice.windows),
+            "coherence": round(voice.coherence, 3),
+        }
+        audio = session.tracker.audio_of(voice)
+        seconds = len(audio) / SAMPLE_RATE
+        report["clean_seconds"] = round(seconds, 2)
+
+        profiles = self.repository.speaker_profiles()
+        self._match(session, voice, profiles)
+        profile = _find(profiles, voice.profile_id)
+        report |= {
+            "profile_id": voice.profile_id,
+            "confidence": voice.confidence,
+            "scores": voice.scores,
+        }
+        if profile and voice.confidence == "confident":
+            self.repository.record_speaker_conversation(profile["id"])
+
+        if seconds < self.settings.min_learning_seconds:
+            return report | {"action": "skipped", "reason": "not enough clean speech"}
+        if voice.coherence < self.settings.min_coherence:
+            return report | {"action": "skipped", "reason": "sounds like more than one voice"}
+        if voice.confidence == "tentative":
+            return report | {"action": "skipped", "reason": "not sure who this is"}
 
         if profile is None:
-            raise SpeakerAlreadyEnrolledError(
-                f"'{display_name}' is already enrolled as a speaker."
+            profile_id = self.repository.create_speaker_profile(
+                None, voice.embedding, voice.pooled_seconds
             )
+            self.repository.record_speaker_conversation(profile_id)
+            return report | {"action": "created", "profile_id": profile_id}
 
-        return profile
-
-    def list_profiles(self) -> list[dict]:
-        return self.repository.list_speaker_profiles()
-
-    def identify(
-        self,
-        audio_path: Path,
-    ) -> SpeakerMatch:
-        sample = self.embed_file(audio_path)
-        embedding = torch.tensor(
-            sample.embedding,
-            dtype=torch.float32,
-        )
-
-        profiles = self.repository.speaker_profiles_for_matching()
-
-        best_profile = None
-        best_similarity = float("-inf")
-
-        for profile in profiles:
-            for stored in profile["samples"]:
-                reference = torch.tensor(
-                    stored["embedding"],
-                    dtype=torch.float32,
-                )
-                reference = F.normalize(reference, p=2, dim=0)
-
-                similarity = F.cosine_similarity(
-                    embedding.unsqueeze(0),
-                    reference.unsqueeze(0),
-                ).item()
-
-                if similarity > best_similarity:
-                    best_similarity = similarity
-                    best_profile = profile
-
-        similarity = round(best_similarity, 4) if best_profile is not None else None
-
-        if best_profile is None or best_similarity < SPEAKER_REVIEW_THRESHOLD:
-            return SpeakerMatch(
-                status="unknown",
-                profile_id=None,
-                display_name=None,
-                similarity=similarity,
-                duration_seconds=sample.duration_seconds,
-                anonymous=False,
-            )
-
-        if best_similarity < SPEAKER_KNOWN_THRESHOLD:
-            return SpeakerMatch(
-                status="uncertain",
-                profile_id=best_profile["id"],
-                display_name=best_profile["display_name"],
-                similarity=similarity,
-                duration_seconds=sample.duration_seconds,
-                anonymous=bool(best_profile.get("anonymous", False)),
-            )
-
-        return SpeakerMatch(
-            status="known",
-            profile_id=best_profile["id"],
-            display_name=best_profile["display_name"],
-            similarity=similarity,
-            duration_seconds=sample.duration_seconds,
-            anonymous=bool(best_profile.get("anonymous", False)),
-        )
-
-    def embed_file(
-        self,
-        audio_path: Path,
-    ) -> EmbeddedAudio:
-        waveform, sample_rate = torchaudio.load(audio_path)
-
-        if waveform.numel() == 0:
-            raise SpeakerAudioError("Audio file contains no samples.")
-
-        if waveform.shape[0] > 1:
-            waveform = waveform.mean(dim=0, keepdim=True)
-
-        if sample_rate != TARGET_SAMPLE_RATE:
-            waveform = torchaudio.functional.resample(
-                waveform,
-                sample_rate,
-                TARGET_SAMPLE_RATE,
-            )
-
-        duration_seconds = waveform.shape[1] / TARGET_SAMPLE_RATE
-
-        if duration_seconds < SPEAKER_IDENTIFY_MIN_SECONDS:
-            raise SpeakerAudioError(
-                "Each audio clip must be at least "
-                f"{SPEAKER_IDENTIFY_MIN_SECONDS:g} seconds."
-            )
-
-        waveform = waveform.to(dtype=torch.float32)
-
-        with torch.inference_mode():
-            embedding = self.classifier.encode_batch(waveform)
-
-        embedding = embedding.squeeze().to(dtype=torch.float32)
-        embedding = F.normalize(embedding, p=2, dim=0)
-
-        return EmbeddedAudio(
-            embedding=embedding.cpu().tolist(),
-            duration_seconds=duration_seconds,
-        )
-
-    def _save_uploads(
-        self,
-        uploads: Iterable[FileStorage],
-    ) -> list[Path]:
-        paths = []
-
-        for uploaded in uploads:
-            if uploaded is None or not uploaded.filename:
-                continue
-
-            if Path(uploaded.filename).suffix.lower() != ".wav":
-                raise SpeakerError("Only WAV audio is supported.")
-
-            with NamedTemporaryFile(
-                suffix=".wav",
-                delete=False,
-            ) as temporary_file:
-                uploaded.save(temporary_file)
-                paths.append(Path(temporary_file.name))
-
-        return paths
-
-    def _delete_temporary_files(
-        self,
-        paths: Iterable[Path],
-    ) -> None:
-        for path in paths:
-            path.unlink(missing_ok=True)
-
-    def reinforce_from_uploads(
-        self,
-        profile_id: int,
-        uploads: Iterable[FileStorage],
-    ) -> dict:
-        audio_paths = self._save_uploads(uploads)
-
-        try:
-            if len(audio_paths) != 1:
-                raise SpeakerError(
-                    "Provide exactly one WAV file in multipart field 'audio'."
-                )
-
-            return self.reinforce(profile_id, audio_paths[0])
-        finally:
-            self._delete_temporary_files(audio_paths)
-
-    def reinforce(
-        self,
-        profile_id: int,
-        audio_path: Path,
-    ) -> dict:
-        sample = self.embed_file(audio_path)
-
-        if sample.duration_seconds < SPEAKER_REINFORCE_MIN_SECONDS:
-            return {
-                "ok": True,
-                "accepted": False,
-                "reason": "clip_too_short",
-                "duration_seconds": round(sample.duration_seconds, 3),
-                "ask_identification": False,
-            }
-
-        new_embedding = F.normalize(
-            torch.tensor(sample.embedding, dtype=torch.float32), p=2, dim=0
-        )
-        stored_samples = self.repository.get_speaker_samples(profile_id)
-        if stored_samples is None:
-            raise SpeakerNotFoundError(f"Speaker profile '{profile_id}' was not found.")
-        stored_embeddings = [
-            F.normalize(torch.tensor(s["embedding"], dtype=torch.float32), p=2, dim=0)
-            for s in stored_samples
+        similarities = [
+            cosine(voice.embedding, np.array(s["embedding"])) for s in profile["samples"]
         ]
-        best_existing_similarity = None
-        if stored_embeddings:
-            similarities = [
-                F.cosine_similarity(new_embedding.unsqueeze(0), ref.unsqueeze(0)).item()
-                for ref in stored_embeddings
-            ]
-            best_existing_similarity = max(similarities)
-
-            if best_existing_similarity < SPEAKER_REINFORCE_THRESHOLD:
-                return {
-                    "ok": True,
-                    "accepted": False,
-                    "reason": "similarity_below_reinforce_threshold",
-                    "similarity": round(best_existing_similarity, 4),
-                    "ask_identification": False,
-                }
-
-            if best_existing_similarity >= SPEAKER_REDUNDANCY_THRESHOLD:
-                return {
-                    "ok": True,
-                    "accepted": False,
-                    "reason": "redundant_sample",
-                    "similarity": round(best_existing_similarity, 4),
-                    "ask_identification": False,
-                }
-
-        remove_sample_ids: list[int] = []
-
-        if len(stored_samples) >= SPEAKER_MAX_SAMPLES:
-            best_pair_similarity = float("-inf")
-            victim_id = None
-
-            for i in range(len(stored_embeddings)):
-                for j in range(i + 1, len(stored_embeddings)):
-                    similarity = F.cosine_similarity(
-                        stored_embeddings[i].unsqueeze(0),
-                        stored_embeddings[j].unsqueeze(0),
-                    ).item()
-                    if similarity > best_pair_similarity:
-                        best_pair_similarity = similarity
-                        victim_id = stored_samples[i]["id"]
-
-            for idx, ref in enumerate(stored_embeddings):
-                similarity = F.cosine_similarity(
-                    new_embedding.unsqueeze(0), ref.unsqueeze(0)
-                ).item()
-                if similarity > best_pair_similarity:
-                    best_pair_similarity = similarity
-                    victim_id = stored_samples[idx]["id"]
-
-            remove_sample_ids = (
-                [victim_id] if victim_id is not None else [stored_samples[0]["id"]]
-            )
-
-        profile = self.repository.replace_speaker_samples(
-            profile_id=profile_id,
-            remove_sample_ids=remove_sample_ids,
-            new_embedding=sample.embedding,
-            new_duration_seconds=sample.duration_seconds,
-        )
-
-        ask_identification = bool(
-            profile is not None
-            and profile.get("anonymous", False)
-            and profile["sample_count"] % SPEAKER_ANONYMOUS_ASK_CADENCE == 0
-        )
-
-        return {
-            "ok": True,
-            "accepted": True,
-            "similarity": (
-                round(best_existing_similarity, 4)
-                if best_existing_similarity is not None
+        if similarities and max(similarities) >= self.settings.redundant:
+            return report | {"action": "skipped", "reason": "nothing new"}
+        self.repository.add_speaker_sample(
+            profile["id"],
+            voice.embedding,
+            voice.pooled_seconds,
+            replace_sample_id=(
+                _most_redundant(profile["samples"])["id"]
+                if len(profile["samples"]) >= SPEAKER_MAX_SAMPLES
                 else None
             ),
-            "anonymous": bool(profile.get("anonymous", False)) if profile else None,
-            "ask_identification": ask_identification,
-            "profile": profile,
+        )
+        return report | {"action": "reinforced"}
+
+    def _merge_split_profiles(self):
+        """One person can end up with two profiles under the same name."""
+        merged = []
+        profiles = [p for p in self.repository.speaker_profiles() if p["samples"]]
+        for index, keep in enumerate(profiles):
+            for drop in profiles[index + 1 :]:
+                if (
+                    keep["name"]
+                    and _same_name(keep["name"], drop["name"])
+                    and cosine(_profile_centroid(keep), _profile_centroid(drop))
+                    >= self.settings.confident
+                ):
+                    self._merge_profiles(keep, drop)
+                    merged.append([keep["id"], drop["id"]])
+                    return merged
+        return merged
+
+    def _merge_profiles(self, keep, drop):
+        self.repository.merge_speaker_profiles(keep["id"], drop["id"])
+        samples = keep["samples"] + drop["samples"]
+        removed = []
+        while len(samples) > SPEAKER_MAX_SAMPLES:
+            victim = _most_redundant(samples)
+            samples = [s for s in samples if s is not victim]
+            removed.append(victim["id"])
+        if removed:
+            self.repository.delete_speaker_samples(removed)
+
+    # Diagnostics
+
+    def _debug(self, session, segment_ids, spoken, unknown_seconds):
+        tracker = session.tracker
+        return {
+            "settings": asdict(self.settings),
+            "unmatched_seconds": round(unknown_seconds, 2),
+            "voices": [
+                {
+                    "voice": voice.index,
+                    "turn_seconds": round(seconds, 2),
+                    "pooled_seconds": round(voice.pooled_seconds, 2),
+                    "coherence": round(voice.coherence, 3),
+                    "profile_id": voice.profile_id,
+                    "confidence": voice.confidence,
+                    "pinned": voice.pinned,
+                    "scores": voice.scores,
+                }
+                for voice, seconds in spoken
+            ],
+            "segments": [
+                {
+                    "segment": segment.id,
+                    "recorded_seconds": round(segment.raw_seconds, 2),
+                    "speech_seconds": round(segment.seconds, 2),
+                    "level_db": segment.level_db,
+                    "windows": [
+                        {
+                            "start": round(w.start / SAMPLE_RATE, 2),
+                            "end": round(w.end / SAMPLE_RATE, 2),
+                            "voice": w.voice.index if w.voice else None,
+                            "similarity": (
+                                round(w.similarity, 3) if w.similarity is not None else None
+                            ),
+                            "clean": w.clean,
+                            "reason": w.reason,
+                        }
+                        for w in segment.windows
+                    ],
+                }
+                for segment_id in segment_ids
+                if (segment := tracker.segments.get(segment_id))
+            ],
         }
 
-    def promote(self, profile_id: int, name: str) -> dict:
-        name = name.strip()
 
-        if not name:
-            raise SpeakerError("Provide a non-empty speaker name.")
+def _find(profiles, profile_id):
+    return next((p for p in profiles if p["id"] == profile_id), None)
 
-        profile = self.repository.promote_speaker_profile(
-            profile_id=profile_id,
-            display_name=name,
-            normalized_name=self.normalized_speaker_name(name),
-        )
 
-        if profile is None:
-            raise SpeakerNotFoundError(
-                f"Anonymous speaker profile '{profile_id}' was not found or name is taken."
-            )
+def _same_name(a, b):
+    return a is not None and b is not None and a.casefold() == b.casefold()
 
-        return profile
+
+def _centroid(samples):
+    return normalize(np.mean([np.array(s["embedding"]) for s in samples], axis=0))
+
+
+def _profile_centroid(profile):
+    return _centroid(profile["samples"])
+
+
+def _most_redundant(samples):
+    embeddings = np.array([s["embedding"] for s in samples])
+    similarity = embeddings @ embeddings.T
+    np.fill_diagonal(similarity, -1.0)
+    return samples[int(np.argmax(similarity.max(axis=1)))]
+
+
+def _clean_name(value):
+    name = re.sub(r"\s+", " ", value).strip(" .,!?") if isinstance(value, str) else ""
+    name = re.sub(r"\s*#\d+$", "", name)
+    if not name or len(name) > MAX_NAME_LENGTH or _same_name(name, GUEST):
+        raise ValidationError("name must be the user's name, for example Sam.")
+    return name.title() if name.islower() else name
+
+
+def _failure(status, problem, tool):
+    return {
+        "ok": False,
+        "status": status,
+        "error": (
+            f"Nothing was changed. {problem} Do not call {tool} again until "
+            "they answer."
+        ),
+    }

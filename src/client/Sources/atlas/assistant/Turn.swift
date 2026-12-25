@@ -43,6 +43,8 @@ final class TurnContext: @unchecked Sendable {
     var committedReplyIndex: Int?
     var committedReply: String?
     var logHandle: PersistentLog.TurnHandle?
+    /// Runs when Atlas audibly starts this turn.
+    var onUtteranceStarted: (() -> Void)?
 
     // MARK: Own lock
 
@@ -246,6 +248,8 @@ final class TurnContext: @unchecked Sendable {
 struct SegmentResult: Sendable {
     let transcript: String
     let input: STTInput
+    /// The VAD channel, for the logs.
+    var vad = Data()
 
     static let empty = SegmentResult(
         transcript: "", input: STTInput(pcm: Data(), sampleRate: 16_000))
@@ -271,14 +275,13 @@ final class PendingUserTurn {
     /// The most recently voided attempt; the next attempt carries over any
     /// tool rounds it completed.
     var lastVoided: TurnContext?
+    /// One per segment that was long enough to use.
+    var speakerStreams: [SpeakerStream] = []
     /// Side effects already applied for this turn, so a re-attempt doesn't
     /// repeat them.
     var preparation = Preparation()
 
     struct Preparation {
-        var enrollmentDone = false
-        var shouldRequestName = false
-        var nameInstruction: String?
         var acknowledgedReminder = false
     }
 

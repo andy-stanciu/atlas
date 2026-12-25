@@ -3,6 +3,7 @@ private let allTools: Set<String> = [
     "list_reminders", "cancel_reminder", "address_reminder", "schedule_sequence",
     "list_sequences", "cancel_sequence", "music_play", "music_pause", "music_resume",
     "music_skip", "music_previous", "music_volume", "music_status",
+    "set_user_name", "forget_user_name",
 ]
 
 extension RegressionCase {

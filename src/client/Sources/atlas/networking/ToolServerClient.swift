@@ -126,14 +126,15 @@ final class ToolServerClient: @unchecked Sendable {
             .tools
     }
 
-    func runTool(_ call: ToolCall) async throws -> String {
+    func runTool(_ call: ToolCall, speakerSession: String?) async throws -> String {
         let url = Config.toolServerURL
             .appendingPathComponent("tools")
             .appendingPathComponent("call")
 
         let payload = ToolExecutionRequest(
             name: call.function.name,
-            arguments: call.function.arguments
+            arguments: call.function.arguments,
+            speakerSession: speakerSession
         )
 
         var request = URLRequest(url: url)

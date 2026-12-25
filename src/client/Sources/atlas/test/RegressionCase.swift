@@ -5,6 +5,14 @@ struct RegressionCase {
     let kind: RegressionKind
     let prompt: String
     let activeReminderText: String?
+    /// Who identify_speaker reports. Real turns always have someone.
+    let speakers: [SpeakerReport.Speaker]
+    /// Earlier messages of the conversation, after the system prompt.
+    let history: [Message]
+    /// Replaces the canned result of a tool.
+    let toolResults: [String: String]
+    let replyContains: [String]
+    let replyOmits: [String]
     let requiredTools: Set<String>
     let forbiddenTools: Set<String>
     let expectedArgumentValues: [String: [String: JSONValue]]
@@ -19,6 +27,11 @@ struct RegressionCase {
         kind: RegressionKind = .standard,
         prompt: String,
         activeReminderText: String? = nil,
+        speakers: [SpeakerReport.Speaker] = [
+            .init(label: "Andy", name: "Andy", confidence: "confident")
+        ],
+        history: [Message] = [],
+        toolResults: [String: String] = [:],
         requiredTools: Set<String> = [],
         forbiddenTools: Set<String> = [],
         expectedArgumentValues: [String: [String: JSONValue]] = [:],
@@ -26,12 +39,19 @@ struct RegressionCase {
         minimumCallCount: Int = 0,
         maximumCallCount: Int? = nil,
         expectedToolOrder: [String]? = nil,
-        minimumCallsByTool: [String: Int] = [:]
+        minimumCallsByTool: [String: Int] = [:],
+        replyContains: [String] = [],
+        replyOmits: [String] = []
     ) {
         self.name = name
         self.kind = kind
         self.prompt = prompt
         self.activeReminderText = activeReminderText
+        self.speakers = speakers
+        self.history = history
+        self.toolResults = toolResults
+        self.replyContains = replyContains
+        self.replyOmits = replyOmits
         self.requiredTools = requiredTools
         self.forbiddenTools = forbiddenTools
         self.expectedArgumentValues = expectedArgumentValues
@@ -126,6 +146,13 @@ struct RegressionCase {
             failures.append("Final reply was empty.")
         }
 
+        for text in replyContains where !result.reply.localizedCaseInsensitiveContains(text) {
+            failures.append("Expected the reply to contain \"\(text)\".")
+        }
+        for text in replyOmits where result.reply.localizedCaseInsensitiveContains(text) {
+            failures.append("Expected the reply not to contain \"\(text)\".")
+        }
+
         return failures
     }
 }
@@ -139,6 +166,7 @@ extension RegressionCase {
             + activeReminderCases
             + musicCases
             + generalCases
+            + nameCases
     }
 }
 

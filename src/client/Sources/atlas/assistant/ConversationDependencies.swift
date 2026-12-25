@@ -22,13 +22,12 @@ protocol AssistantLLM: LLMServing {
         announcementNumber: Int,
         isConversationInterruption: Bool
     ) async throws -> String
-
-    func extractSpeakerName(from utterance: String) async throws -> String?
 }
 
 protocol ToolServing: Sendable {
     func availableTools() async throws -> [ToolDefinition]
-    func runTool(_ call: ToolCall) async throws -> String
+    /// `speakerSession` tells the name tools whose voices are in the room.
+    func runTool(_ call: ToolCall, speakerSession: String?) async throws -> String
 }
 
 /// Tool server endpoints for scheduled speech (reminders, announcements).
@@ -38,10 +37,10 @@ protocol SpeechQueueServing: ToolServing {
 }
 
 protocol SpeakerIdentifying: Sendable {
-    func identify(_ wavURL: URL) async throws -> SpeakerIdentificationResponse
-    func reinforce(profileID: Int, wavURL: URL) async throws -> SpeakerReinforceResponse
-    func enrollAnonymous(wavURLs: [URL]) async throws -> SpeakerEnrollResponse
-    func promote(profileID: Int, name: String) async throws -> SpeakerEnrollResponse
+    func appendAudio(sessionID: String, segmentID: Int, pcm: Data) async throws
+    func identify(sessionID: String, segmentIDs: [Int]) async throws -> SpeakerReport
+    func endSession(_ sessionID: String) async throws -> Data
+    func markNameAsked(profileID: Int) async throws
 }
 
 /// Synthesizes one sentence to 24 kHz s16le mono PCM. Blocking.
