@@ -26,8 +26,8 @@ final class SpeakerClient: @unchecked Sendable {
         try await post("sessions/\(sessionID)/end")
     }
 
-    func markNameAsked(profileID: Int) async throws {
-        _ = try await post("profiles/\(profileID)/asked")
+    func markNameAsked(sessionID: String, voice: Int) async throws {
+        _ = try await post("sessions/\(sessionID)/voices/\(voice)/asked")
     }
 
     private func post(

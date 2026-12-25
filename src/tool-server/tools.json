@@ -2,17 +2,6 @@
   {
     "type": "function",
     "function": {
-      "name": "get_current_datetime",
-      "description": "Get the current date, time, and day of week. Always call this when the user asks for the time, date, or day of the week or before scheduling anything.",
-      "parameters": {
-        "type": "object",
-        "properties": {}
-      }
-    }
-  },
-  {
-    "type": "function",
-    "function": {
       "name": "set_light",
       "description": "Turn one room's lights on or off right now. For future light changes use schedule_sequence.",
       "parameters": {

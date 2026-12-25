@@ -82,9 +82,11 @@ final class Harness {
         satellite.startedBursts.compactMap { tts.text(forBytes: $0) }
     }
 
-    /// The text of the user-role messages of the nth LLM request.
+    /// The text of the user-role messages of the nth LLM request, without
+    /// the current time.
     func userMessages(ofRequest index: Int) -> [String] {
-        llm.requests.get()[index].filter { $0.role == "user" }.map(\.content)
+        llm.requests.get()[index].filter { $0.role == "user" }
+            .map { $0.content.components(separatedBy: "\n\n{\"current_datetime\"")[0] }
     }
 
     func waitUntil(
@@ -241,7 +243,7 @@ struct TurnTakingTests {
         let roles = request.dropFirst().map(\.role)
         #expect(roles.prefix(4) == ["user", "assistant", "tool", "user"])
         #expect(request[1].content == "turn on the light")
-        #expect(request[4].content == "the kitchen one")
+        #expect(request[4].content.hasPrefix("the kitchen one\n\n{"))
         #expect(request.last?.content.contains("kept talking") == true)
         #expect(h.tools.calls.get() == ["set_light"])
         #expect(h.spoken == ["The kitchen light is on."])

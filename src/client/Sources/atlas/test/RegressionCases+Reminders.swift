@@ -49,13 +49,22 @@ extension RegressionCase {
         ),
 
         .init(
-            name: "Time lookup before absolute reminder",
+            name: "Reminder at a clock time",
             kind: .edgeCase,
             prompt: "Remind me at 8 PM to take out the trash.",
-            requiredTools: ["get_current_datetime", "schedule_reminder"],
-            expectedArgumentContains: ["schedule_reminder": ["text": "take out the trash"]],
-            minimumCallCount: 2,
-            expectedToolOrder: ["get_current_datetime", "schedule_reminder"]
+            requiredTools: ["schedule_reminder"],
+            expectedArgumentValues: ["schedule_reminder": ["time": .string("8:00 PM")]],
+            expectedArgumentContains: ["schedule_reminder": ["text": "take out the trash"]]
+        ),
+
+        .init(
+            name: "Reminder on a named day",
+            kind: .edgeCase,
+            prompt: "Remind me on Friday at 9 AM to call the dentist.",
+            requiredTools: ["schedule_reminder"],
+            expectedArgumentValues: [
+                "schedule_reminder": ["date": .string("2026-08-07"), "time": .string("9:00 AM")]
+            ]
         ),
 
         .init(

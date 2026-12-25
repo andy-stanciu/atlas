@@ -6,7 +6,7 @@ import Testing
 private func report(_ label: String, name: String?, ask: Int? = nil) -> SpeakerReport {
     SpeakerReport(
         speakers: [.init(label: label, name: name, confidence: "confident")],
-        askNameProfileID: ask
+        askNameVoice: ask
     )
 }
 
@@ -63,10 +63,44 @@ struct SpeakerTests {
         h.utterance("sam")
         try await h.waitUntil("the answer reaches the LLM") { h.llm.requests.get().count == 2 }
         let contents = h.llm.requests.get()[1].map(\.content)
-        #expect(contents.dropFirst().prefix(4) == [
-            "what time is it", "It's noon.", Config.nameQuestion, "sam",
+        #expect(contents.dropFirst().prefix(3) == [
+            "what time is it", "It's noon.", Config.nameQuestion,
         ])
+        #expect(contents[4].hasPrefix("sam\n\n{"))
         try await h.waitUntilListening()
+    }
+
+    @Test func givingANameSkipsTheNameQuestion() async throws {
+        let h = Harness()
+        h.speaker.reports.set([report("Guest", name: nil, ask: 0)])
+        h.llm.enqueue(LLMStep(toolCalls: ["set_user_name"]))
+        h.llm.enqueue(LLMStep(text: "Nice to meet you."))
+
+        h.utterance("my name is sam")
+        try await h.waitUntil("the reply plays") { h.spoken.last == "Nice to meet you." }
+        try await h.waitUntilListening()
+        #expect(h.speaker.asked.get().isEmpty)
+        #expect(!h.history.contains { $0.content == Config.nameQuestion })
+    }
+
+    @Test func onlyTheLatestMessageSaysWhatTimeItIs() async throws {
+        let h = Harness()
+        h.llm.enqueue(LLMStep(text: "Hi."))
+        h.llm.enqueue(LLMStep(text: "It's noon."))
+        h.utterance("hello")
+        try await h.waitUntil("the reply plays") { h.spoken == ["Hi."] }
+        try await h.waitUntilListening()
+        h.utterance("what time is it")
+        try await h.waitUntil("the second reply plays") { h.spoken.last == "It's noon." }
+        try await h.waitUntilListening()
+
+        let timed = h.llm.requests.get()[1].filter { $0.content.contains("current_datetime") }
+        #expect(timed.count == 1)
+        #expect(timed.first?.content.hasPrefix("what time is it") == true)
+        #expect(!h.history.contains { $0.content.contains("current_datetime") })
+        #expect(
+            CurrentDateTime.json(RegressionCase.now)
+                == #"{"current_datetime":{"date":"2026-08-03","day_of_week":"Monday","time":"2:24 PM"}}"#)
     }
 
     @Test func interruptingTheReplyPostponesTheNameQuestion() async throws {

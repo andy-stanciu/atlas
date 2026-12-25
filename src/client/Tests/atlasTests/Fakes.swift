@@ -307,7 +307,7 @@ final class FakeSpeaker: SpeakerIdentifying, @unchecked Sendable {
             $0.append(Identify(sessionID: sessionID, segmentIDs: segmentIDs, bytes: bytes))
         }
         return reports.mutate {
-            $0.isEmpty ? SpeakerReport(speakers: [], askNameProfileID: nil) : $0.removeFirst()
+            $0.isEmpty ? SpeakerReport(speakers: [], askNameVoice: nil) : $0.removeFirst()
         }
     }
 
@@ -316,7 +316,7 @@ final class FakeSpeaker: SpeakerIdentifying, @unchecked Sendable {
         return Data()
     }
 
-    func markNameAsked(profileID: Int) async throws {
-        asked.mutate { $0.append(profileID) }
+    func markNameAsked(sessionID: String, voice: Int) async throws {
+        asked.mutate { $0.append(voice) }
     }
 }

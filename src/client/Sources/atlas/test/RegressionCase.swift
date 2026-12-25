@@ -158,6 +158,9 @@ struct RegressionCase {
 }
 
 extension RegressionCase {
+    /// Monday, August 3, 2026, 2:24 PM Pacific.
+    static let now = Date(timeIntervalSince1970: 1_785_792_240)
+
     static var all: [RegressionCase] {
         dateTimeCases
             + lightCases

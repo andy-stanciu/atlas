@@ -6,7 +6,6 @@ from recurrence import RecurrenceError, attach_anchor, parse_repeat
 from time_utils import (
     TIMEZONE,
     ValidationError,
-    current_datetime,
     from_storage,
     now_utc,
     resolve_schedule,
@@ -153,7 +152,6 @@ class AtlasService:
         return {
             "ok": True,
             "reminders": reminders,
-            "current_datetime": current_datetime(),
         }
 
     def cancel_reminder(self, arguments):
@@ -206,7 +204,6 @@ class AtlasService:
         return {
             "ok": True,
             "sequences": sequences,
-            "current_datetime": current_datetime(),
         }
 
     def cancel_sequence(self, arguments):

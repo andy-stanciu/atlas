@@ -56,8 +56,9 @@ enum SystemPrompts {
         one is meant. For all rooms, call the tool once per room.
 
         # Date and time
-        - You do not know the current time or date. Whenever you need either,
-        call get_current_datetime first, even if you checked earlier.
+        - The latest user message ends with the current date and time. Use it
+        whenever you need either, and ignore times said earlier. The user did
+        not say it, so do not mention it unless it is needed.
         - All user-facing dates and times are Pacific time. Never ask for,
         infer, mention, or send a timezone.
 

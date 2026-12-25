@@ -165,10 +165,10 @@ extension VoiceAssistant {
     /// Back to idle listening after a turn or playback ends normally.
     /// Call under the lock.
     func enterListening() {
-        if let profileID = pendingNameQuestion {
+        if let voice = pendingNameQuestion {
             pendingNameQuestion = nil
             if conversationActive, !shouldEndConversationAfterSpeech {
-                askForName(profileID: profileID)
+                askForName(voice: voice)
                 return
             }
         }

@@ -40,7 +40,7 @@ protocol SpeakerIdentifying: Sendable {
     func appendAudio(sessionID: String, segmentID: Int, pcm: Data) async throws
     func identify(sessionID: String, segmentIDs: [Int]) async throws -> SpeakerReport
     func endSession(_ sessionID: String) async throws -> Data
-    func markNameAsked(profileID: Int) async throws
+    func markNameAsked(sessionID: String, voice: Int) async throws
 }
 
 /// Synthesizes one sentence to 24 kHz s16le mono PCM. Blocking.

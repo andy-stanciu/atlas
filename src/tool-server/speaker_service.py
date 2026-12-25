@@ -89,6 +89,9 @@ class SpeakerService:
             if not present and unknown_seconds == 0 and tracker.current:
                 present = [tracker.current]
 
+            for voice, _ in spoken:
+                voice.turns.add(segment_ids[0])
+
             profiles = self.repository.speaker_profiles()
             for voice in present:
                 self._match(session, voice, profiles)
@@ -103,7 +106,7 @@ class SpeakerService:
             return {
                 "ok": True,
                 "speakers": speakers,
-                "ask_name_profile_id": self._profile_to_ask(
+                "ask_name_voice": self._voice_to_ask(
                     present, unknown_seconds, profiles
                 ),
                 "debug": self._debug(session, segment_ids, spoken, unknown_seconds),
@@ -122,8 +125,28 @@ class SpeakerService:
                 "merged_profiles": self._merge_split_profiles(),
             }
 
-    def mark_name_asked(self, profile_id):
-        return self.repository.update_speaker_profile(profile_id, name_asked=True)
+    def mark_name_asked(self, session_id, voice_index):
+        """Saves the voice if it's new, so it's never asked again."""
+        with self.sessions_lock:
+            session = self.sessions.get(session_id)
+        if session is None:
+            return False
+        with session.lock:
+            voice = next(
+                (v for v in session.tracker.voices if v.index == voice_index), None
+            )
+            if voice is None:
+                return False
+            if voice.profile_id is None:
+                self._pin(
+                    voice,
+                    self.repository.create_speaker_profile(
+                        None, voice.embedding, voice.pooled_seconds
+                    ),
+                )
+            return self.repository.update_speaker_profile(
+                voice.profile_id, name_asked=True
+            )
 
     def list_profiles(self):
         return [
@@ -242,20 +265,25 @@ class SpeakerService:
                 kept.append(voice)
         return kept
 
-    def _profile_to_ask(self, present, unknown_seconds, profiles):
+    def _voice_to_ask(self, present, unknown_seconds, profiles):
         if len(present) != 1 or unknown_seconds > 0:
             return None
         voice = present[0]
-        profile = _find(profiles, voice.profile_id)
         if (
-            voice.confidence != "confident"
-            or profile is None
-            or profile["name"] is not None
-            or profile["name_asked"]
-            or profile["conversations"] < self.settings.familiar_conversations
+            voice.confidence == "tentative"
+            or voice.pooled_seconds < self.settings.min_naming_seconds
         ):
             return None
-        return profile["id"]
+        profile = _find(profiles, voice.profile_id)
+        if profile and (profile["name"] is not None or profile["name_asked"]):
+            return None
+        familiar = (
+            profile is not None
+            and profile["conversations"] >= self.settings.familiar_conversations
+        )
+        if not familiar and len(voice.turns) < self.settings.ask_after_turns:
+            return None
+        return voice.index
 
     # Labels
 
@@ -397,7 +425,7 @@ class SpeakerService:
         score = scores[namesake["id"]]
         if score < self.settings.tentative:
             return False
-        if current is None or voice.confidence != "confident":
+        if current is None or current["name"] is None or voice.confidence != "confident":
             return True
         if score >= self.settings.confident:
             return True
@@ -523,6 +551,7 @@ class SpeakerService:
             "voices": [
                 {
                     "voice": voice.index,
+                    "turns": len(voice.turns),
                     "turn_seconds": round(seconds, 2),
                     "pooled_seconds": round(voice.pooled_seconds, 2),
                     "coherence": round(voice.coherence, 3),

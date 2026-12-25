@@ -152,14 +152,14 @@ struct SpeakerReport: Decodable, Sendable {
     }
 
     let speakers: [Speaker]
-    /// A familiar voice we've never asked for a name, if now's a good time.
-    let askNameProfileID: Int?
+    /// An unnamed voice we've never asked for a name, if now's a good time.
+    let askNameVoice: Int?
     /// The full response, for the logs.
     var raw = Data()
 
     enum CodingKeys: String, CodingKey {
         case speakers
-        case askNameProfileID = "ask_name_profile_id"
+        case askNameVoice = "ask_name_voice"
     }
 }
 
@@ -167,7 +167,7 @@ extension SpeakerReport {
     static let toolName = "identify_speaker"
 
     /// For turns where speaker ID failed or heard nobody.
-    static let unrecognized = SpeakerReport(speakers: [], askNameProfileID: nil)
+    static let unrecognized = SpeakerReport(speakers: [], askNameVoice: nil)
 
     /// What the LLM is told. A repeating reminder rides along, so it can be
     /// turned off, asked about, or ignored like anything else.
@@ -187,8 +187,6 @@ extension SpeakerReport {
                 "If the user did it or wants it to stop, call address_reminder now. "
                     + "Thanks or okay does not mean they did it. For anything else, call the "
                     + "tools their message needs and answer as usual.")
-            // Right after a reminder, the model otherwise makes up the time.
-            result["current_time"] = .string("unknown, call get_current_datetime")
         }
         if speakers.count <= 1 {
             let known = speakers.first.flatMap { $0.name == nil ? nil : $0.label }

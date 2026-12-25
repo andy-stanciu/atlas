@@ -1,5 +1,5 @@
 private let allTools: Set<String> = [
-    "get_current_datetime", "set_light", "get_light_status", "schedule_reminder",
+    "set_light", "get_light_status", "schedule_reminder",
     "list_reminders", "cancel_reminder", "address_reminder", "schedule_sequence",
     "list_sequences", "cancel_sequence", "music_play", "music_pause", "music_resume",
     "music_skip", "music_previous", "music_volume", "music_status",
@@ -31,7 +31,8 @@ extension RegressionCase {
             kind: .edgeCase,
             prompt: "How are you doing today?",
             forbiddenTools: allTools,
-            maximumCallCount: 0
+            maximumCallCount: 0,
+            replyOmits: ["2:24", "August"]
         ),
     ]
 }

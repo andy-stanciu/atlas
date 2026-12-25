@@ -245,7 +245,7 @@ extension VoiceAssistant {
             lock.withLock { turn.preparation.acknowledgedReminder = acknowledgedReminder }
         }
 
-        let endAfterSpeech: @Sendable () async -> Void = { [weak self] in
+        let endAfterSpeech: @Sendable (ConversationResult) async -> Void = { [weak self] _ in
             self?.scheduleConversationEndAfterSpeech()
         }
 
@@ -261,7 +261,7 @@ extension VoiceAssistant {
             return
         }
 
-        var onCompletion: (@Sendable () async -> Void)?
+        var onCompletion: (@Sendable (ConversationResult) async -> Void)?
         if closing != .none {
             trailingInstructions.append(
                 acknowledgedReminder
@@ -269,9 +269,11 @@ extension VoiceAssistant {
                     : SystemPrompts.conversationClosingInstruction
             )
             onCompletion = endAfterSpeech
-        } else if let profileID = speakers?.askNameProfileID {
-            onCompletion = { [weak self] in
-                self?.lock.withLock { self?.pendingNameQuestion = profileID }
+        } else if let voice = speakers?.askNameVoice {
+            onCompletion = { [weak self] result in
+                // They may have just told us.
+                guard !result.successfulToolNames.contains("set_user_name") else { return }
+                self?.lock.withLock { self?.pendingNameQuestion = voice }
             }
         }
 
@@ -316,7 +318,7 @@ extension VoiceAssistant {
         trailingInstructions: [String],
         purpose: PlaybackPurpose = .response,
         playThinkingFiller: Bool,
-        onCompletion: (@Sendable () async -> Void)? = nil
+        onCompletion: (@Sendable (ConversationResult) async -> Void)? = nil
     ) async throws {
         if playThinkingFiller {
             let filler = nextThinkingFiller()
@@ -361,7 +363,7 @@ extension VoiceAssistant {
         guard isCurrentTurn(attempt) else {
             return
         }
-        await onCompletion?()
+        await onCompletion?(result)
     }
 
     /// Writes the attempt's messages to history, once it's current and not
@@ -443,10 +445,11 @@ extension VoiceAssistant {
 
     // MARK: - Proactive turns
 
-    /// Asks a familiar voice for a name, once ever. Counts as asked as soon as
+    /// Asks an unnamed voice for a name, once ever. Counts as asked as soon as
     /// the question starts playing, and joins the history then, so the answer
     /// is just the next user turn. Call under the lock.
-    func askForName(profileID: Int) {
+    func askForName(voice: Int) {
+        let sessionID = speakerSessionID
         let attempt = TurnContext(id: nextTurnID, kind: .proactive)
         nextTurnID += 1
         attempt.onUtteranceStarted = { [weak self, speakerClient] in
@@ -454,7 +457,7 @@ extension VoiceAssistant {
             self?.trimHistory()
             Task {
                 do {
-                    try await speakerClient.markNameAsked(profileID: profileID)
+                    try await speakerClient.markNameAsked(sessionID: sessionID, voice: voice)
                 } catch {
                     Log.speaker("marking as asked failed: \(error.localizedDescription)")
                 }

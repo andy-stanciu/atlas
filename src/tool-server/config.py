@@ -70,4 +70,8 @@ class SpeakerSettings:
     min_learning_seconds: float = 4.0
     min_coherence: float = 0.30
     redundant: float = 0.90
+
+    # Asking an unnamed voice for a name: enough turns in this conversation, or
+    # enough earlier conversations
+    ask_after_turns: int = 3
     familiar_conversations: int = 2

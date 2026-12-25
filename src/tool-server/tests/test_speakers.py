@@ -219,21 +219,77 @@ class SpeakerTests(unittest.TestCase):
 
     def familiar_guest(self):
         for index in range(2):
-            self.assertIsNone(
-                self.say(f"visit-{index}", (SAM, 5))["ask_name_profile_id"]
-            )
+            self.assertIsNone(self.say(f"visit-{index}", (SAM, 5))["ask_name_voice"])
             self.service.end_session(f"visit-{index}")
 
-    def test_asks_a_familiar_voice_once(self):
+    def test_asks_a_familiar_voice_right_away_and_only_once(self):
         self.familiar_guest()
-        profile_id = self.say("a", (SAM, 3))["ask_name_profile_id"]
-        self.assertIsNotNone(profile_id)
-        self.service.mark_name_asked(profile_id)
-        self.assertIsNone(self.say("a", (SAM, 3))["ask_name_profile_id"])
+        voice = self.say("a", (SAM, 3))["ask_name_voice"]
+        self.assertTrue(self.service.mark_name_asked("a", voice))
+        self.assertIsNone(self.say("a", (SAM, 3))["ask_name_voice"])
+        self.assertEqual(self.names(), [None])
+
+    def test_asks_a_new_voice_on_its_third_turn_and_remembers_the_no(self):
+        for _ in range(2):
+            self.assertIsNone(self.say("a", (SAM, 1.2))["ask_name_voice"])
+        voice = self.say("a", (SAM, 1.2))["ask_name_voice"]
+        self.assertIsNotNone(voice)
+        self.assertEqual(self.names(), [])
+        self.assertTrue(self.service.mark_name_asked("a", voice))
+        self.assertIsNone(self.say("a", (SAM, 1.2))["ask_name_voice"])
+        self.service.end_session("a")
+
+        for _ in range(4):
+            self.assertIsNone(self.say("b", (SAM, 3))["ask_name_voice"])
+        self.assertEqual(self.names(), [None])
+
+    def test_answering_the_question_names_that_voice(self):
+        for _ in range(3):
+            voice = self.say("a", (SAM, 2))["ask_name_voice"]
+        self.service.mark_name_asked("a", voice)
+        self.say("a", (SAM, 0.6))
+        self.assertEqual(self.name("a", "Sam")["status"], "named")
+        self.assertEqual(self.names(), ["Sam"])
+
+    def test_an_answer_can_link_to_a_profile_that_was_not_recognized(self):
+        self.add_profile("Sam", v2=0.34, v5=0.94)
+        for _ in range(3):
+            voice = self.say("a", (SAM, 2))["ask_name_voice"]
+        self.assertIsNotNone(voice)
+        self.service.mark_name_asked("a", voice)
+        # The next clip sounds a little more like the saved profile.
+        self.repository.add_speaker_sample(1, normalize(np.eye(8)[SAM]), 2.0)
+        self.say("a", (SAM, 2))
+        self.assertEqual(self.name("a", "Sam")["status"], "linked_to_existing")
+        self.assertEqual(self.names(), ["Sam"])
+
+    def test_a_second_person_gets_their_own_three_turns(self):
+        self.enroll(ANDY, "Andy")
+        for _ in range(4):
+            self.assertIsNone(self.say("a", (ANDY, 3))["ask_name_voice"])
+        asks = [self.say("a", (SAM, 4))["ask_name_voice"] for _ in range(3)]
+        self.assertEqual([ask is not None for ask in asks], [False, False, True])
+
+    def test_a_continued_turn_counts_once(self):
+        self.say("a", (SAM, 3))
+        first = self.segment
+        self.say("a", (SAM, 3))
+        self.service.identify("a", [self.segment, self.segment + 1])
+        self.assertIsNone(self.service.identify("a", [first])["ask_name_voice"])
+
+    def test_does_not_ask_someone_it_may_know(self):
+        self.add_profile("Andy", v0=0.4, v5=0.9)
+        for _ in range(4):
+            self.assertIsNone(self.say("a", (ANDY, 3))["ask_name_voice"])
+
+    def test_asking_an_unknown_voice_or_session_is_refused(self):
+        self.assertFalse(self.service.mark_name_asked("nobody", 0))
+        self.say("a", (SAM, 3))
+        self.assertFalse(self.service.mark_name_asked("a", 9))
 
     def test_does_not_ask_while_several_people_talk(self):
         self.familiar_guest()
-        self.assertIsNone(self.say("a", (SAM, 5), (ANDY, 4))["ask_name_profile_id"])
+        self.assertIsNone(self.say("a", (SAM, 5), (ANDY, 4))["ask_name_voice"])
 
     def test_forgetting_keeps_the_voice_and_never_asks_again(self):
         self.familiar_guest()
@@ -246,7 +302,7 @@ class SpeakerTests(unittest.TestCase):
         result = self.say("b", (SAM, 4))
         self.assertEqual(self.labels(result), ["Guest"])
         self.assertEqual(result["speakers"][0]["confidence"], "confident")
-        self.assertIsNone(result["ask_name_profile_id"])
+        self.assertIsNone(result["ask_name_voice"])
 
     def test_cleanup_keeps_voices_that_were_asked(self):
         asked = self.add_profile(None, v0=1.0)

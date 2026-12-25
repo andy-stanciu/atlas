@@ -79,11 +79,11 @@ def create_app():
     def speaker_profiles():
         return jsonify(ok=True, profiles=speaker_service.list_profiles())
 
-    @app.post("/speaker/profiles/<int:profile_id>/asked")
-    def speaker_name_asked(profile_id):
-        if speaker_service.mark_name_asked(profile_id):
+    @app.post("/speaker/sessions/<session_id>/voices/<int:voice>/asked")
+    def speaker_name_asked(session_id, voice):
+        if speaker_service.mark_name_asked(session_id, voice):
             return jsonify(ok=True)
-        return jsonify(ok=False, error="Speaker profile was not found."), 404
+        return jsonify(ok=False, error="That voice was not found."), 404
 
     @app.post("/speaker/sessions/<session_id>/segments/<int:segment_id>/audio")
     def speaker_audio(session_id, segment_id):

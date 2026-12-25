@@ -83,16 +83,15 @@ flowchart TB
 | `GET /speech/next` | The active speech item, or else the oldest queued one (marked active), or `null` |
 | `POST /speech/announcement/<id>/delivered` | Mark an announcement delivered |
 | `GET /speaker/profiles` | List speaker profiles |
-| `POST /speaker/profiles/<id>/asked` | Record that this voice was asked for a name |
 | `POST /speaker/sessions/<id>/segments/<n>/audio` | Append raw 16 kHz s16le mono audio to a segment |
-| `POST /speaker/sessions/<id>/identify` | `{"segments": [n, …]}` → `speakers` (`label`, `name`, `confidence`, `profile_id`), `ask_name_profile_id`, `debug` |
+| `POST /speaker/sessions/<id>/identify` | `{"segments": [n, …]}` → `speakers` (`label`, `name`, `confidence`, `profile_id`), `ask_name_voice`, `debug` |
+| `POST /speaker/sessions/<id>/voices/<n>/asked` | Record that this voice was asked for a name; saves the voice if it's new |
 | `POST /speaker/sessions/<id>/end` | Learn from the conversation; returns what was done |
 
 ## Tools
 
 | Tool | Notes |
 |---|---|
-| `get_current_datetime` | Pacific date, time, day of week. |
 | `set_light`, `get_light_status` | `room` ∈ kitchen, living_room, office, bathroom, bedroom (aliases: "living room", "lounge", "study"). |
 | `schedule_reminder` | `text` + (`in_minutes` \| `time` [+ `date`]) [+ `repeat`]. |
 | `list_reminders`, `cancel_reminder` | By `reminder_id`. |
@@ -142,7 +141,7 @@ Short clips are enough to notice that the voice changed, but too noisy to say wh
 - `name` is null for anonymous profiles, and names can repeat. Two Andys in one turn are labelled "Andy #1" and "Andy #2", fixed for the conversation.
 - `set_user_name` returns `named`, `renamed`, `already_named` or `linked_to_existing` (another profile has that name and the voice fits it). It changes nothing on `speaker_unclear` (weak match) or `multiple_speakers`; the error tells the LLM what to ask.
 - `forget_user_name` makes the profile anonymous but keeps the voice.
-- A voice is familiar after two earlier conversations. It's asked once (`name_asked`), and only when it's the only one talking.
+- An unnamed voice is asked for its name on its third turn in a conversation (`ask_after_turns`), or right away if it's known from two earlier conversations (`familiar_conversations`). It's asked once, ever (`name_asked`), only when it's the only one talking, and not when it might be someone Atlas knows (a tentative match).
 - Anonymous profiles that were never asked are deleted after 24 h without use. Asked ones are kept, so a "no" is remembered.
 - Same-name profiles that match confidently are merged when a conversation ends.
 

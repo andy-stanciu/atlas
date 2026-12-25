@@ -5,9 +5,9 @@ A self-hosted voice assistant for the home. Say "Hey Atlas" to a small satellite
 ## What it does
 
 - **Conversation:** "Hey Atlas" opens a conversation. Follow-ups don't need the wake word until the conversation times out (5 s of silence after a reply) or you close it with a phrase addressed to Atlas ("thanks Atlas", "that's all Atlas", "bye Atlas"). Replies are streamed and spoken sentence by sentence, and you can interrupt them at any time (barge-in).
-- **Tools:** lights by room, one-off and recurring reminders, scheduled sequences of actions (lights, announcements, reminders), the current date and time, and Spotify playback. Tools are declared in [`tools.json`](src/tool-server/tools.json) and run by the tool server. Lights are currently an in-memory stub; no real light hardware is connected yet.
+- **Tools:** lights by room, one-off and recurring reminders, scheduled sequences of actions (lights, announcements, reminders), and Spotify playback. Tools are declared in [`tools.json`](src/tool-server/tools.json) and run by the tool server. Lights are currently an in-memory stub; no real light hardware is connected yet.
 - **Reminders that persist:** a due reminder is spoken and repeated every 30 s until you tell Atlas it's done. Announcements are spoken once, word for word.
-- **Speaker recognition:** Atlas tells voices apart while it listens, even several in one conversation, and addresses people it knows by name. Tell it your name, correct it, or ask it to forget you at any time. It asks a familiar but unnamed voice for a name once, ever; no means no.
+- **Speaker recognition:** Atlas tells voices apart while it listens, even several in one conversation, and addresses people it knows by name. Tell it your name, correct it, or ask it to forget you at any time. It asks a new voice for a name after three turns, once ever; no means no.
 - **Music:** Spotify plays through the satellite and is automatically ducked and low-passed while Atlas is listening or speaking.
 
 ## Devices

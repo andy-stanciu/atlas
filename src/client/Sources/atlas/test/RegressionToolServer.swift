@@ -32,9 +32,6 @@ actor RegressionToolServer: ToolServing {
             return result
         }
         switch call.function.name {
-        case "get_current_datetime":
-            return #"{"ok":true,"current_datetime":{"date":"2026-08-03","day_of_week":"Monday","time":"2:24 PM"}}"#
-
         case "set_light":
             let room = stringArgument("room", from: call) ?? "unknown"
             let power = stringArgument("power", from: call) ?? "unknown"

@@ -89,7 +89,8 @@ enum RegressionTests {
                     ] + testCase.history,
                     activeReminderText: testCase.activeReminderText,
                     speakers: SpeakerReport(
-                        speakers: testCase.speakers, askNameProfileID: nil)
+                        speakers: testCase.speakers, askNameVoice: nil),
+                    now: RegressionCase.now
                 )
                 let calls = await toolServer.calls()
                 let failures = testCase.validate(result: result, calls: calls)

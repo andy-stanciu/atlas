@@ -3,7 +3,7 @@ from pathlib import Path
 from lights import LightService
 from music import MusicService
 from speaker_service import SpeakerService
-from time_utils import ValidationError, current_datetime
+from time_utils import ValidationError
 
 
 class ToolRegistry:
@@ -26,7 +26,6 @@ class ToolRegistry:
             return {"ok": False, "error": "Tool arguments must be a JSON object."}
 
         handlers = {
-            "get_current_datetime": lambda: {"ok": True, **current_datetime()},
             "get_light_status": lambda: self.lights.get(arguments.get("room")),
             "set_light": lambda: self.lights.set(
                 arguments.get("room"), arguments.get("power")

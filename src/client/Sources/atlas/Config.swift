@@ -76,10 +76,13 @@ struct Config {
     static let wakeGreeting = "Hey Atlas"
     static let wakeWords: Set<String> = ["atlas", "alice"]
 
+    /// User-facing times. Same as TIMEZONE in the tool server.
+    static let timeZone = TimeZone(identifier: "America/Los_Angeles")!
+
     // Speaker identification
     static let speakerChunkBytes = 16_000  // 0.5 s at 16 kHz
     static let nameQuestion =
-        "By the way, I recognize your voice, but I don't know your name. "
+        "By the way, I don't know your name yet. "
         + "What should I call you? No worries if you'd rather not say."
 
     // Spoken feedback

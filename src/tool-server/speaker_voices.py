@@ -156,6 +156,9 @@ class Voice:
     scores: list[dict] = field(default_factory=list)
     embedding: np.ndarray | None = None
     pooled_seconds: float = 0.0
+    # First segment of each turn this voice spoke in. A continued turn is
+    # identified again with more segments, but still counts once.
+    turns: set[int] = field(default_factory=set)
 
     @property
     def centroid(self):
@@ -296,7 +299,7 @@ class VoiceTracker:
         return best
 
     def _new_voice(self):
-        voice = Voice(index=len(self.voices))
+        voice = Voice(index=max((v.index for v in self.voices), default=-1) + 1)
         self.voices.append(voice)
         return voice
 
@@ -311,6 +314,7 @@ class VoiceTracker:
         for window in drop.windows:
             window.voice = keep
         keep.windows.extend(drop.windows)
+        keep.turns |= drop.turns
         self.voices.remove(drop)
         if self.current is drop:
             self.current = keep

@@ -18,15 +18,6 @@ def from_storage(value):
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
-def current_datetime():
-    now = datetime.now(TIMEZONE)
-    return {
-        "date": now.strftime("%Y-%m-%d"),
-        "time": now.strftime("%-I:%M %p"),
-        "day_of_week": now.strftime("%A"),
-    }
-
-
 def resolve_schedule(arguments):
     minutes = arguments.get("in_minutes")
     date = arguments.get("date")

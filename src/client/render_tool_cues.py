@@ -30,7 +30,6 @@ OUT_DIR = os.path.join(
 )
 
 CUES = {
-    "tool_get_current_datetime": "Let me check the time.",
     "tool_set_light": "Adjusting the lights.",
     "tool_get_light_status": "Checking the lights.",
     "tool_schedule_reminder": "Setting that reminder.",

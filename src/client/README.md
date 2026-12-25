@@ -97,6 +97,7 @@ flowchart TB
 | `assistant/VoiceAssistantMusic.swift` | Music duck target from assistant state. |
 | `assistant/ConversationEngine.swift` | LLM ↔ tool loop (≤ `maxToolLoopSteps`). Also used by the regression suite. |
 | `assistant/ConversationDependencies.swift` | Protocols for everything the assistant talks to (satellite, sfx, TTS, STT sessions, LLM, tool server, speaker service), so the engine and the assistant can run against fakes. |
+| `assistant/CurrentDateTime.swift` | The date and time added to the latest user message. |
 | `assistant/SystemPrompts.swift` | The main system prompt and every per-turn instruction. |
 | `assistant/SentenceAccumulator.swift` | Splits the streamed reply into speakable chunks (≥ 50 chars per sentence, forced split near 300). |
 | `assistant/ReplyPostProcessor.swift` | Drops emoji and trailing "anything else?" offers; spells clock times as words. |
@@ -150,11 +151,11 @@ The line between continuing a turn and interrupting it is the moment Atlas audib
 
 - **Continuation (before Atlas responds):** new speech puts the attempt on hold and records another segment of the same turn. A playing filler is flushed. On the segment's first STT word the attempt is voided. When the user stops, a new attempt runs over the whole turn ("turn on the lights" + "in the kitchen"). If the voided attempt had already run tools, their calls and results are carried forward and the new words go in as a follow-up message, so nothing runs twice. If the segment had no words (noise), the held attempt resumes.
 - **Barge-in (after Atlas responds):** immediate, with no grace period. Playback is flushed, the attempt is superseded, and a new turn starts. History keeps what the user heard: completed tool rounds plus only the reply sentences that started playing. The next turn's trailing instructions tell the model it was interrupted.
-- **Proactive speech** (reminders, announcements, and turns Atlas starts itself, such as asking a familiar voice for a name) can only be barged into after `Config.interruptGracePeriodSeconds` (1 s). A proactive turn that hasn't spoken yet gives way as soon as the user talks: it's cancelled, and the name question waits for a later turn.
+- **Proactive speech** (reminders, announcements, and turns Atlas starts itself, such as asking a new voice for a name) can only be barged into after `Config.interruptGracePeriodSeconds` (1 s). A proactive turn that hasn't spoken yet gives way as soon as the user talks: it's cancelled, and the name question waits for a later turn.
 
 ## Conversation engine and prompts
 
-`ConversationEngine.respond` appends the user message, plus a trailing user message with any per-turn instructions (closing/farewell), then loops: stream a completion → run any tool calls against the tool server → repeat until the model produces text.
+`ConversationEngine.respond` appends the user message with the current date and time at its end (dropped again before the message joins the history, so there's never an old time to confuse it with), plus a trailing user message with any per-turn instructions (closing/farewell), then loops: stream a completion → run any tool calls against the tool server → repeat until the model produces text.
 
 - History is capped at 24 messages and trimmed to the most recent 14 (the system prompt is always kept).
 - Prompts are deliberately prefix-stable for vLLM's prefix cache: the system prompt and history never change mid-conversation, and JSON is encoded with sorted keys. Set `Config.llmPrefixStabilityCheck = true` to log whenever the shared prefix between consecutive requests shrinks.
@@ -173,8 +174,8 @@ The line between continuing a turn and interrupting it is the moment Atlas audib
 The [tool server](../tool-server/README.md#speaker-identification) does the work; the client streams it audio and acts on the answer.
 
 - Each conversation has a **speaker session**. Segments are streamed to it in 0.5 s chunks as they're recorded, so asking who spoke at the end of a turn is quick. Name tool calls carry the session ID, so the LLM never handles profile IDs.
-- The LLM is told **who is speaking** through a finished `identify_speaker` tool call that the client adds after each user message (`SpeakerReport.toolMessages`). It isn't a real tool and isn't kept in history. A plain note doesn't work: once Atlas has said "I don't have your name", the model believes that over a note, but it trusts tool results. Tentative matches use the name too.
-- When the server says a voice is familiar and was never asked, Atlas asks `Config.nameQuestion` once its reply has **finished playing**. The question joins the history and counts as asked the moment it starts; if the user talks first, it waits for a later turn. The answer is an ordinary turn: the LLM calls `set_user_name` or moves on.
+- The LLM is told **who is speaking** through a finished `identify_speaker` tool call that the client adds after the latest user message (`SpeakerReport.toolMessages`). It isn't a real tool and isn't kept in history. A plain note doesn't work: once Atlas has said "I don't have your name", the model believes that over a note, but it trusts tool results. Tentative matches use the name too.
+- When the server says it's time to ask a voice for its name (`ask_name_voice`), Atlas asks `Config.nameQuestion` once its reply has **finished playing**. The question joins the history and counts as asked the moment it starts; if the user talks first, it waits for a later turn, and if they gave their name in that same turn, it's skipped. The answer is an ordinary turn: the LLM calls `set_user_name` or moves on.
 - Ending the conversation ends the session, and that's when the server learns voices.
 
 ## Satellite link

@@ -101,8 +101,8 @@ extension RegressionCase {
             prompt: "What time is it?",
             activeReminderText: "Time to take out the trash.",
             history: trash,
-            requiredTools: ["get_current_datetime"],
-            forbiddenTools: ["address_reminder"]
+            forbiddenTools: ["address_reminder"],
+            replyContains: ["2:24"]
         ),
 
         .init(
@@ -130,8 +130,8 @@ extension RegressionCase {
             prompt: "What's today's date?",
             activeReminderText: "Time to take out the trash.",
             history: trash,
-            requiredTools: ["get_current_datetime"],
-            forbiddenTools: ["address_reminder"]
+            forbiddenTools: ["address_reminder"],
+            replyContains: ["August 3"]
         ),
     ]
 }

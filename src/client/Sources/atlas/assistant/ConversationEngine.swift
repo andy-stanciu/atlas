@@ -102,12 +102,16 @@ final class ConversationEngine: @unchecked Sendable {
         ],
         activeReminderText: String? = nil,
         speakers: SpeakerReport = .unrecognized,
-        trailingInstructions: [String] = []
+        trailingInstructions: [String] = [],
+        now: Date = Date()
     ) async throws -> ConversationResult {
         var messages = history
         var durableMessages = history
         let userMessage = Message(role: "user", content: userText)
-        messages.append(userMessage)
+        // Only the latest message says what time it is, so an old time can't be
+        // mistaken for the current one.
+        messages.append(
+            Message(role: "user", content: userText + "\n\n" + CurrentDateTime.json(now)))
         durableMessages.append(userMessage)
         onMessage(userMessage)
         messages.append(contentsOf: speakers.toolMessages(repeatingReminder: activeReminderText))
