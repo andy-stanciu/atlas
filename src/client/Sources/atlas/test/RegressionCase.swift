@@ -21,6 +21,8 @@ struct RegressionCase {
     let maximumCallCount: Int?
     let expectedToolOrder: [String]?
     let minimumCallsByTool: [String: Int]
+    /// What the end check should say about Atlas's reply; nil skips it.
+    let ends: Bool?
 
     init(
         name: String,
@@ -41,7 +43,8 @@ struct RegressionCase {
         expectedToolOrder: [String]? = nil,
         minimumCallsByTool: [String: Int] = [:],
         replyContains: [String] = [],
-        replyOmits: [String] = []
+        replyOmits: [String] = [],
+        ends: Bool? = nil
     ) {
         self.name = name
         self.kind = kind
@@ -60,6 +63,7 @@ struct RegressionCase {
         self.maximumCallCount = maximumCallCount
         self.expectedToolOrder = expectedToolOrder
         self.minimumCallsByTool = minimumCallsByTool
+        self.ends = ends
     }
 
     func validate(
@@ -170,6 +174,7 @@ extension RegressionCase {
             + musicCases
             + generalCases
             + nameCases
+            + endingCases
     }
 }
 

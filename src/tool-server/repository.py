@@ -344,6 +344,7 @@ class Repository:
                     "name": row.name,
                     "name_asked": row.name_asked,
                     "conversations": row.conversations,
+                    "turns": row.turns,
                     "samples": [
                         {
                             "id": sample.id,
@@ -380,9 +381,11 @@ class Repository:
             )
             return result.rowcount > 0
 
-    def record_speaker_conversation(self, profile_id):
+    def record_speaker_conversation(self, profile_id, turns):
         return self.update_speaker_profile(
-            profile_id, conversations=SpeakerProfileRow.conversations + 1
+            profile_id,
+            conversations=SpeakerProfileRow.conversations + 1,
+            turns=SpeakerProfileRow.turns + turns,
         )
 
     def add_speaker_sample(
@@ -422,6 +425,7 @@ class Repository:
                 .values(speaker_id=keep_id)
             )
             keep.conversations += drop.conversations
+            keep.turns += drop.turns
             keep.name_asked = keep.name_asked or drop.name_asked
             session.execute(
                 delete(SpeakerProfileRow).where(SpeakerProfileRow.id == drop_id)

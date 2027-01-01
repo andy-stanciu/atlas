@@ -55,7 +55,8 @@ enum RegressionTests {
             return 1
         }
         let toolServer = RegressionToolServer(tools: tools)
-        let engine = ConversationEngine(llm: LLMClient(), toolServer: toolServer)
+        let llm = LLMClient()
+        let engine = ConversationEngine(llm: llm, toolServer: toolServer)
         // `--test names` runs only cases whose name contains "names".
         let filter = CommandLine.arguments.drop { $0 != "--test" }.dropFirst().first
         let cases = RegressionCase.all.filter {
@@ -93,7 +94,16 @@ enum RegressionTests {
                     now: RegressionCase.now
                 )
                 let calls = await toolServer.calls()
-                let failures = testCase.validate(result: result, calls: calls)
+                var failures = testCase.validate(result: result, calls: calls)
+                var canEnd: Double?
+                if let ends = testCase.ends, let check = EndCheck(messages: result.finalMessages) {
+                    let probability = try await llm.canEnd(check)
+                    canEnd = probability
+                    if (probability >= Config.endCheckThreshold) != ends {
+                        failures.append(
+                            "Expected the conversation to \(ends ? "end" : "stay open").")
+                    }
+                }
 
                 out.line("[calls] " + String(describing: calls.map(\.function.name)))
                 for call in calls {
@@ -103,6 +113,9 @@ enum RegressionTests {
                     )
                 }
                 out.line("[reply] \(result.reply)")
+                if let canEnd {
+                    out.line(String(format: "[end check] %.2f", canEnd))
+                }
 
                 if failures.isEmpty {
                     passedNames.append(testCase.name)

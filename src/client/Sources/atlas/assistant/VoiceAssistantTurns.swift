@@ -83,6 +83,7 @@ extension VoiceAssistant {
     }
 
     private func startUserAttempt(_ turn: PendingUserTurn) {
+        cancelEnding()
         let attempt = TurnContext(id: nextTurnID, kind: .user)
         nextTurnID += 1
 
@@ -228,63 +229,25 @@ extension VoiceAssistant {
             trailingInstructions.append(SystemPrompts.userContinuedInstruction)
         }
 
-        let preparation = lock.withLock { turn.preparation }
-
-        let activeReminder = await notificationCoordinator?
-            .acknowledgementEligibleReminderSnapshot()
-        let evaluation = ConversationClosing.evaluate(
-            userText: userText,
-            normalizedText: normalizedText
-        )
-        let closing = startedConversation ? .none : evaluation.result
-        var acknowledgedReminder = preparation.acknowledgedReminder
-        if closing != .none, activeReminder != nil, !acknowledgedReminder {
-            try await whenReleased(attempt) {}
-            acknowledgedReminder =
-                await notificationCoordinator?.acknowledgeActiveReminder() ?? false
-            lock.withLock { turn.preparation.acknowledgedReminder = acknowledgedReminder }
-        }
-
-        let endAfterSpeech: @Sendable (ConversationResult) async -> Void = { [weak self] _ in
-            self?.scheduleConversationEndAfterSpeech()
-        }
-
-        if closing == .closeNow, !acknowledgedReminder {
-            try await generate(
-                attempt,
-                userText: userText,
-                speakers: speakers,
-                trailingInstructions: trailingInstructions + [SystemPrompts.farewellInstruction],
-                playThinkingFiller: false,
-                onCompletion: endAfterSpeech
-            )
-            return
-        }
-
-        var onCompletion: (@Sendable (ConversationResult) async -> Void)?
-        if closing != .none {
-            trailingInstructions.append(
-                acknowledgedReminder
-                    ? SystemPrompts.conversationClosingWithReminderInstruction
-                    : SystemPrompts.conversationClosingInstruction
-            )
-            onCompletion = endAfterSpeech
-        } else if let voice = speakers?.askNameVoice {
-            onCompletion = { [weak self] result in
-                // They may have just told us.
-                guard !result.successfulToolNames.contains("set_user_name") else { return }
-                self?.lock.withLock { self?.pendingNameQuestion = voice }
-            }
-        }
-
         try await generate(
             attempt,
-            userText: evaluation.requestRemainder ?? userText,
+            userText: userText,
             speakers: speakers,
             trailingInstructions: trailingInstructions,
             playThinkingFiller: settings.playThinkingFillers && !wakeOnly
                 && turn.lastVoided == nil,
-            onCompletion: onCompletion
+            onCompletion: { [weak self] result in
+                // Unless they just told us their name, ask before ending.
+                if let voice = speakers?.askNameVoice,
+                    !result.successfulToolNames.contains("set_user_name")
+                {
+                    self?.lock.withLock { self?.pendingNameQuestion = voice }
+                } else if !wakeOnly,
+                    let check = EndCheck(messages: result.finalMessages, user: fullText)
+                {
+                    self?.startEndCheck(check, after: attempt)
+                }
+            }
         )
     }
 
@@ -449,6 +412,7 @@ extension VoiceAssistant {
     /// the question starts playing, and joins the history then, so the answer
     /// is just the next user turn. Call under the lock.
     func askForName(voice: Int) {
+        cancelEnding()
         let sessionID = speakerSessionID
         let attempt = TurnContext(id: nextTurnID, kind: .proactive)
         nextTurnID += 1

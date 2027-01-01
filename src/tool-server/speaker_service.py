@@ -225,7 +225,16 @@ class SpeakerService:
                 # Someone else in the room is already known to be this person.
                 candidates = [(s, p) for s, p in ranked if p["id"] not in taken]
                 if candidates and candidates[0][0] >= self.settings.tentative:
-                    score, profile = candidates[0]
+                    # An unnamed profile may just be a poor recording of
+                    # someone we know, so a close named one wins.
+                    floor = max(
+                        self.settings.tentative,
+                        candidates[0][0] - self.settings.profile_margin,
+                    )
+                    score, profile = next(
+                        ((s, p) for s, p in candidates if p["name"] and s >= floor),
+                        candidates[0],
+                    )
                     confidence = "tentative"
 
         # Don't let one weaker reading undo a confident match.
@@ -269,21 +278,18 @@ class SpeakerService:
         if len(present) != 1 or unknown_seconds > 0:
             return None
         voice = present[0]
-        if (
-            voice.confidence == "tentative"
-            or voice.pooled_seconds < self.settings.min_naming_seconds
-        ):
+        if voice.pooled_seconds < self.settings.min_naming_seconds:
             return None
         profile = _find(profiles, voice.profile_id)
         if profile and (profile["name"] is not None or profile["name_asked"]):
             return None
-        familiar = (
-            profile is not None
-            and profile["conversations"] >= self.settings.familiar_conversations
-        )
-        if not familiar and len(voice.turns) < self.settings.ask_after_turns:
-            return None
-        return voice.index
+        if any(
+            entry["name"] and entry["score"] >= self.settings.tentative
+            for entry in voice.scores
+        ):
+            return None  # It may be someone we know.
+        turns = len(voice.turns) + (profile["turns"] if profile else 0)
+        return voice.index if turns >= self.settings.ask_after_turns else None
 
     # Labels
 
@@ -479,10 +485,17 @@ class SpeakerService:
             "confidence": voice.confidence,
             "scores": voice.scores,
         }
-        if profile and voice.confidence == "confident":
-            self.repository.record_speaker_conversation(profile["id"])
+        anonymous = profile is None or profile["name"] is None
+        if profile and (voice.confidence == "confident" or anonymous):
+            self.repository.record_speaker_conversation(
+                profile["id"], len(voice.turns)
+            )
 
-        if seconds < self.settings.min_learning_seconds:
+        if seconds < (
+            self.settings.min_anonymous_seconds
+            if anonymous
+            else self.settings.min_learning_seconds
+        ):
             return report | {"action": "skipped", "reason": "not enough clean speech"}
         if voice.coherence < self.settings.min_coherence:
             return report | {"action": "skipped", "reason": "sounds like more than one voice"}
@@ -493,7 +506,7 @@ class SpeakerService:
             profile_id = self.repository.create_speaker_profile(
                 None, voice.embedding, voice.pooled_seconds
             )
-            self.repository.record_speaker_conversation(profile_id)
+            self.repository.record_speaker_conversation(profile_id, len(voice.turns))
             return report | {"action": "created", "profile_id": profile_id}
 
         similarities = [
@@ -514,14 +527,15 @@ class SpeakerService:
         return report | {"action": "reinforced"}
 
     def _merge_split_profiles(self):
-        """One person can end up with two profiles under the same name."""
+        """One person can end up with two profiles: under the same name, or
+        with one or both unnamed."""
         merged = []
         profiles = [p for p in self.repository.speaker_profiles() if p["samples"]]
-        for index, keep in enumerate(profiles):
-            for drop in profiles[index + 1 :]:
+        for index, first in enumerate(profiles):
+            for second in profiles[index + 1 :]:
+                keep, drop = (first, second) if first["name"] else (second, first)
                 if (
-                    keep["name"]
-                    and _same_name(keep["name"], drop["name"])
+                    (drop["name"] is None or _same_name(keep["name"], drop["name"]))
                     and cosine(_profile_centroid(keep), _profile_centroid(drop))
                     >= self.settings.confident
                 ):

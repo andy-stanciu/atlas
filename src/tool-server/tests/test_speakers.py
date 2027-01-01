@@ -219,15 +219,41 @@ class SpeakerTests(unittest.TestCase):
 
     def familiar_guest(self):
         for index in range(2):
-            self.assertIsNone(self.say(f"visit-{index}", (SAM, 5))["ask_name_voice"])
+            self.assertIsNone(self.say(f"visit-{index}", (SAM, 2))["ask_name_voice"])
             self.service.end_session(f"visit-{index}")
 
-    def test_asks_a_familiar_voice_right_away_and_only_once(self):
+    def test_turns_add_up_across_short_conversations(self):
         self.familiar_guest()
-        voice = self.say("a", (SAM, 3))["ask_name_voice"]
+        self.assertEqual(self.service.list_profiles()[0]["turns"], 2)
+        voice = self.say("a", (SAM, 2))["ask_name_voice"]
         self.assertTrue(self.service.mark_name_asked("a", voice))
-        self.assertIsNone(self.say("a", (SAM, 3))["ask_name_voice"])
+        self.assertIsNone(self.say("a", (SAM, 2))["ask_name_voice"])
+        self.service.end_session("a")
+        self.assertIsNone(self.say("b", (SAM, 2))["ask_name_voice"])
         self.assertEqual(self.names(), [None])
+
+    def test_a_short_clip_does_not_teach_a_named_voice(self):
+        self.enroll(ANDY, "Andy")
+        self.say("a", (ANDY, 2))
+        self.assertEqual(
+            self.service.end_session("a")["voices"][0]["reason"],
+            "not enough clean speech",
+        )
+
+    def test_a_poor_unnamed_duplicate_does_not_hide_a_known_person(self):
+        self.add_profile(None, v0=0.45, v5=0.89)
+        self.add_profile("Andy", v0=0.42, v6=0.91)
+        for _ in range(4):
+            result = self.say("a", (ANDY, 2))
+            self.assertEqual(self.labels(result), ["Andy"])
+            self.assertIsNone(result["ask_name_voice"])
+
+    def test_an_unnamed_duplicate_is_merged_into_the_named_profile(self):
+        self.add_profile(None, v0=1.0, v5=0.9)
+        self.add_profile("Andy", v0=1.0, v6=0.9)
+        self.say("a", (ANDY, 5))
+        self.assertEqual(len(self.service.end_session("a")["merged_profiles"]), 1)
+        self.assertEqual(self.names(), ["Andy"])
 
     def test_asks_a_new_voice_on_its_third_turn_and_remembers_the_no(self):
         for _ in range(2):

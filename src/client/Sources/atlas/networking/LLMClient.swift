@@ -265,6 +265,59 @@ final class LLMClient: @unchecked Sendable {
         return speech
     }
 
+    // MARK: - End check
+
+    private struct EndCheckRequest: Encodable {
+        let model = Config.llmModel
+        let messages: [WireRequest.WireMessage]
+        let temperature = 0
+        let max_tokens = 1
+        let logprobs = true
+        let top_logprobs = 10
+        let chat_template_kwargs = ["enable_thinking": false]
+    }
+
+    private struct EndCheckResponse: Decodable {
+        struct Choice: Decodable {
+            struct Logprobs: Decodable {
+                struct Position: Decodable {
+                    struct Candidate: Decodable {
+                        let token: String
+                        let logprob: Double
+                    }
+                    let top_logprobs: [Candidate]
+                }
+                let content: [Position]
+            }
+            let logprobs: Logprobs
+        }
+        let choices: [Choice]
+    }
+
+    func canEnd(_ check: EndCheck) async throws -> Double {
+        var request = makeRequest()
+        request.timeoutInterval = Config.endCheckTimeoutSeconds
+        request.httpBody = try JSONEncoder().encode(
+            EndCheckRequest(messages: check.prompt.map(WireRequest.WireMessage.init)))
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard 200..<300 ~= status else {
+            throw Self.endCheckError("HTTP \(status)")
+        }
+        let candidates = try JSONDecoder().decode(EndCheckResponse.self, from: data)
+            .choices.first?.logprobs.content.first?.top_logprobs ?? []
+        guard let probability = EndCheck.probability(of: candidates.map { ($0.token, $0.logprob) })
+        else {
+            throw Self.endCheckError("the answer was neither yes nor no")
+        }
+        return probability
+    }
+
+    private static func endCheckError(_ message: String) -> NSError {
+        NSError(domain: "LLM", code: 3, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
     // MARK: - Internals
 
     private static func normalizeMessages(

@@ -22,6 +22,9 @@ protocol AssistantLLM: LLMServing {
         announcementNumber: Int,
         isConversationInterruption: Bool
     ) async throws -> String
+
+    /// How likely it is (0 to 1) that the conversation can end.
+    func canEnd(_ check: EndCheck) async throws -> Double
 }
 
 protocol ToolServing: Sendable {

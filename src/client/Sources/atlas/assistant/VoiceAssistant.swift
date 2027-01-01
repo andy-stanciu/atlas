@@ -76,7 +76,10 @@ final class VoiceAssistant {
     var micDebugMaxPeak: Float = 0
 
     var conversationTimeoutWorkItem: DispatchWorkItem?
-    var shouldEndConversationAfterSpeech = false
+    /// The end check said yes: end as soon as Atlas and the user are quiet.
+    /// Survives noise, but new words clear it (see `cancelEnding`).
+    var endWhenQuiet = false
+    var endCheckTask: Task<Void, Never>?
 
     // MARK: Turns
 
@@ -95,7 +98,7 @@ final class VoiceAssistant {
     /// Set by a barge-in; carried into the next user turn's instructions.
     var pendingInterruptionNote: String?
 
-    /// Profile to ask for a name once the current reply has finished playing.
+    /// Voice to ask for a name once the current reply has finished playing.
     var pendingNameQuestion: Int?
 
     // MARK: Playback

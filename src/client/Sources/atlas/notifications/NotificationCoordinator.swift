@@ -22,7 +22,6 @@ actor NotificationCoordinator {
     private var activeReminder: ActiveReminder?
     private var announcementDeliveryInFlight = false
     private var pollingTask: Task<Void, Never>?
-    private var currentReminderWasDeferred = false
 
     init(
         toolServer: any SpeechQueueServing,
@@ -67,7 +66,6 @@ actor NotificationCoordinator {
 
     func markReminderAcknowledged() {
         activeReminder = nil
-        currentReminderWasDeferred = false
     }
 
     private func run() async {
@@ -109,7 +107,6 @@ actor NotificationCoordinator {
 
         switch speech.kind {
         case .reminder:
-            currentReminderWasDeferred = false
             activeReminder = ActiveReminder(
                 speech: speech,
                 announcementCount: 0,
@@ -121,12 +118,6 @@ actor NotificationCoordinator {
         case .announcement:
             await deliverAnnouncement(speech)
         }
-    }
-
-    /// The user talked without finishing the reminder, so a later goodbye
-    /// shouldn't finish it either.
-    func markReminderStillActive() {
-        currentReminderWasDeferred = true
     }
 
     private func deliverAnnouncement(
@@ -275,54 +266,5 @@ actor NotificationCoordinator {
         }
 
         activeReminder = reminder
-    }
-
-    /// Direct server-side path for "bye" while a reminder is active — bypasses
-    /// the LLM entirely, so it always turns the reminder off.
-    @discardableResult
-    func acknowledgeActiveReminder() async -> Bool {
-        guard acknowledgementEligibleReminderSnapshot() != nil else {
-            return false
-        }
-        guard !currentReminderWasDeferred else {
-            return false
-        }
-
-        do {
-            let resultBody = try await toolServer.runTool(
-                ToolCall(
-                    type: nil,
-                    function: ToolFunctionCall(
-                        index: nil,
-                        name: "address_reminder",
-                        arguments: [:]
-                    )
-                ),
-                speakerSession: nil
-            )
-
-            struct AddressReminderResult: Decodable {
-                let ok: Bool
-                let status: String?
-            }
-
-            let result = try JSONDecoder().decode(
-                AddressReminderResult.self,
-                from: Data(resultBody.utf8)
-            )
-
-            guard result.ok, result.status == "acknowledged" else {
-                return false
-            }
-        } catch {
-            Log.system(
-                "[speech] reminder acknowledgement failed: "
-                    + error.localizedDescription
-            )
-            return false
-        }
-
-        markReminderAcknowledged()
-        return true
     }
 }

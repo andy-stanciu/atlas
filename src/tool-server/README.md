@@ -135,15 +135,15 @@ Short clips are enough to notice that the voice changed, but too noisy to say wh
 1. **Windows → voices.** Speech is cut into 2 s windows every second as it streams in. Each window is compared with the *non-overlapping* windows of the voices heard so far, since a window straddling a speaker change resembles both people. A new voice needs two windows that match each other and nobody else. Anything shorter than a window stays with the current speaker unless it's clearly someone else.
 2. **Voices → profiles.** All of a voice's speech in the conversation (up to 10 s) is pooled (short clips too, until there are 2 s of clean speech) and compared with the average of each profile's samples: **confident** ≥ 0.50 and clearly ahead of the next person, **tentative** ≥ 0.35, otherwise **unknown**.
 
-**Learning** happens once, when the conversation ends. A voice needs at least 4 s of clean speech and has to sound like one person throughout (`min_coherence`). Tentative matches teach nothing. Unknown voices become anonymous profiles. Profiles keep at most 10 samples; when full, the most redundant is replaced.
+**Learning** happens once, when the conversation ends. A voice needs at least 4 s of clean speech and has to sound like one person throughout (`min_coherence`). Tentative matches teach nothing. Unknown voices become anonymous profiles, and those need only 1.5 s (`min_anonymous_seconds`), so short commands count. Profiles keep at most 10 samples; when full, the most redundant is replaced.
 
 **Names**
 - `name` is null for anonymous profiles, and names can repeat. Two Andys in one turn are labelled "Andy #1" and "Andy #2", fixed for the conversation.
 - `set_user_name` returns `named`, `renamed`, `already_named` or `linked_to_existing` (another profile has that name and the voice fits it). It changes nothing on `speaker_unclear` (weak match) or `multiple_speakers`; the error tells the LLM what to ask.
 - `forget_user_name` makes the profile anonymous but keeps the voice.
-- An unnamed voice is asked for its name on its third turn in a conversation (`ask_after_turns`), or right away if it's known from two earlier conversations (`familiar_conversations`). It's asked once, ever (`name_asked`), only when it's the only one talking, and not when it might be someone Atlas knows (a tentative match).
-- Anonymous profiles that were never asked are deleted after 24 h without use. Asked ones are kept, so a "no" is remembered.
-- Same-name profiles that match confidently are merged when a conversation ends.
+- An unnamed voice is asked for its name on its third turn (`ask_after_turns`), counted across conversations since many are a single command. It's asked once, ever (`name_asked`), only when it's the only one talking, and not when it might be someone Atlas knows (any named profile at 0.35 or more).
+- Anonymous profiles that were never asked are deleted after 7 days without use. Asked ones are kept, so a "no" is remembered.
+- Profiles that match confidently are merged when a conversation ends if they have the same name or one is unnamed (a poor recording can start a duplicate). For the same reason, a named profile wins a close tentative match.
 
 **Tuning:** thresholds are in `SpeakerSettings` (`config.py`). `speaker_replay.py` runs logged conversations through the whole pipeline with an empty temporary database:
 

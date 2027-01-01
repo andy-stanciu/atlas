@@ -6,6 +6,23 @@ private func person(
 
 private let andy = person("Andy", name: "Andy")
 private let guest = person("Guest")
+/// With the tool call: without it, the history teaches Atlas to claim a name
+/// is saved without saving it.
+private let savedAsBob = [
+    Message(role: "user", content: "Hi, my name is Bob."),
+    Message(
+        role: "assistant", content: "",
+        toolCalls: [
+            ToolCall(
+                id: "call_0",
+                function: ToolFunctionCall(
+                    index: 0, name: "set_user_name", arguments: ["name": .string("Bob")]))
+        ]),
+    Message(
+        role: "tool",
+        content: #"{"name":"Bob","ok":true,"old_name":"Andy","status":"renamed"}"#),
+    Message(role: "assistant", content: "Got it, Bob. I've saved your name."),
+]
 private let nameTools: Set<String> = ["set_user_name", "forget_user_name"]
 private let asked = [
     Message(role: "user", content: "Hey Atlas, what's the capital of France?"),
@@ -298,11 +315,21 @@ extension RegressionCase {
         ),
 
         .init(
+            name: "Names: corrects a name it just saved",
+            prompt: "Wait, that's not true. My name is Andy.",
+            speakers: [person("Bob", name: "Bob")],
+            history: savedAsBob + chat(
+                "Cool. Hey, do you know what my name is now?", "Yes, your name is Bob."
+            ),
+            requiredTools: ["set_user_name"],
+            expectedArgumentValues: ["set_user_name": ["name": .string("Andy")]]
+        ),
+
+        .init(
             name: "Names: corrects a name it was refusing to change",
             prompt: "Hi, my name is Andy.",
             speakers: [person("Bob", name: "Bob")],
-            history: chat(
-                "Hi, my name is Bob.", "Got it, Bob. I've saved your name.",
+            history: savedAsBob + chat(
                 "Wait, that's not true. My name is Andy.",
                 "I'm still recognizing your voice as Bob, not Andy. If you're Andy, could you say your name so I can correct it?"
             ),

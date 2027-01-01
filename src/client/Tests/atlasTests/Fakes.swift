@@ -218,6 +218,25 @@ final class FakeLLM: AssistantLLM, @unchecked Sendable {
     private let steps = Locked<[LLMStep]>([])
     /// The messages of every chat request, in order.
     let requests = Locked<[[Message]]>([])
+    /// Scripted end-check answers, then "no".
+    let endAnswers = Locked<[EndAnswer]>([])
+    let endChecks = Locked<[EndCheck]>([])
+    let cancelledEndChecks = Locked(0)
+
+    func canEnd(_ check: EndCheck) async throws -> Double {
+        endChecks.mutate { $0.append(check) }
+        let answer = endAnswers.mutate { $0.isEmpty ? EndAnswer(probability: 0) : $0.removeFirst() }
+        do {
+            try await answer.gate?.wait()
+        } catch {
+            cancelledEndChecks.mutate { $0 += 1 }
+            throw error
+        }
+        guard let probability = answer.probability else {
+            throw URLError(.timedOut)
+        }
+        return probability
+    }
 
     func enqueue(_ step: LLMStep) {
         steps.mutate { $0.append(step) }
@@ -279,6 +298,12 @@ final class FakeToolServer: SpeechQueueServing, @unchecked Sendable {
     }
 
     func markAnnouncementDelivered(speechID: Int) async throws {}
+}
+
+struct EndAnswer {
+    /// nil fails the check.
+    var probability: Double?
+    var gate: Gate?
 }
 
 /// Records what's streamed and answers with scripted reports, then an empty one.

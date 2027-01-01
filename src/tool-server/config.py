@@ -39,6 +39,7 @@ SPEAKER_MAX_SAMPLES = 10
 SPEAKER_SESSION_IDLE_SECONDS = 10 * 60
 
 SPEAKER_ANONYMOUS_GC_INTERVAL_SECONDS = 24 * 60 * 60
+SPEAKER_ANONYMOUS_KEEP_SECONDS = 7 * 24 * 60 * 60
 
 
 # Similarities are cosine similarities. Use speaker_replay.py to try other values.
@@ -71,7 +72,9 @@ class SpeakerSettings:
     min_coherence: float = 0.30
     redundant: float = 0.90
 
-    # Asking an unnamed voice for a name: enough turns in this conversation, or
-    # enough earlier conversations
+    # Conversations are often one short command, so an unnamed voice is kept
+    # and improved from less speech than a named one.
+    min_anonymous_seconds: float = 1.5
+
+    # Asking an unnamed voice for a name, counting turns across conversations
     ask_after_turns: int = 3
-    familiar_conversations: int = 2

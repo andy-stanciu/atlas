@@ -5,7 +5,7 @@ extension VoiceAssistant {
     func beginConversation() {
         LLMPrefixStability.reset()
         lock.withLock {
-            shouldEndConversationAfterSpeech = false
+            cancelEnding()
             conversationActive = true
             conversationTimeoutWorkItem?.cancel()
             conversationTimeoutWorkItem = nil
@@ -24,7 +24,7 @@ extension VoiceAssistant {
     func beginReminderConversation() {
         LLMPrefixStability.reset()
         lock.withLock {
-            shouldEndConversationAfterSpeech = false
+            cancelEnding()
             conversationActive = true
             speakerSessionID = UUID().uuidString
             conversationTimeoutWorkItem?.cancel()
@@ -40,12 +40,55 @@ extension VoiceAssistant {
         Log.system("Atlas is listening for your reminder response.")
     }
 
-    func scheduleConversationEndAfterSpeech() {
+    /// Asks whether the conversation can end now that Atlas has answered,
+    /// while the reply is still playing.
+    func startEndCheck(_ check: EndCheck, after turn: TurnContext) {
         lock.withLock {
-            shouldEndConversationAfterSpeech = true
-            conversationTimeoutWorkItem?.cancel()
-            conversationTimeoutWorkItem = nil
+            guard conversationActive, isCurrentTurn(turn) else {
+                return
+            }
+            cancelEnding()
+            endCheckTask = Task { [weak self, llm] in
+                do {
+                    let probability = try await llm.canEnd(check)
+                    self?.finishEndCheck(check, probability: probability, turn: turn)
+                } catch is CancellationError {
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    Log.system("[end check] failed: \(error.localizedDescription)")
+                }
+            }
         }
+    }
+
+    private func finishEndCheck(_ check: EndCheck, probability: Double, turn: TurnContext) {
+        let endNow = lock.withLock { () -> Bool in
+            // Cancelled under the lock, so this can't race with new words.
+            guard !Task.isCancelled else {
+                return false
+            }
+            Log.system(String(format: "[end check] %.2f", probability))
+            if let handle = turn.logHandle {
+                PersistentLog.saveEndCheck(handle, check, probability: probability)
+            }
+            guard probability >= Config.endCheckThreshold else {
+                return false
+            }
+            endWhenQuiet = true
+            // Still speaking or recording: enterListening ends it.
+            return state == .listening
+        }
+        if endNow {
+            endConversation()
+        }
+    }
+
+    /// The conversation goes on: the user said something new, or Atlas speaks
+    /// up on its own. Call under the lock.
+    func cancelEnding() {
+        endCheckTask?.cancel()
+        endCheckTask = nil
+        endWhenQuiet = false
     }
 
     func resetConversationTimeout(after delay: TimeInterval = Config.conversationTimeoutSeconds) {
@@ -80,7 +123,7 @@ extension VoiceAssistant {
                 return false
             }
 
-            shouldEndConversationAfterSpeech = false
+            cancelEnding()
             conversationActive = false
             conversationTimeoutWorkItem?.cancel()
             conversationTimeoutWorkItem = nil
@@ -156,7 +199,7 @@ extension VoiceAssistant {
     func transitionToListening() {
         lock.withLock {
             abandonTurns()
-            shouldEndConversationAfterSpeech = false
+            cancelEnding()
             recording = Data()
             recordingVAD = Data()
             speechFrames = 0

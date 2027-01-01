@@ -177,15 +177,16 @@ extension SpeakerReport {
             "next": .string(
                 "To save or change a name you must call set_user_name."
                     + (speakers.contains { $0.name != nil }
-                        ? " Voices can be matched wrongly, so if the user gives a different name "
-                            + "for themselves, call set_user_name with it now."
-                        : "")),
+                        ? " This match can be wrong. If the user gives a different name for "
+                            + "themselves, they are right, even if you refused before: call "
+                            + "set_user_name with it now."
+                        : " If their message is their name, even one word, call it now.")),
         ]
         if let repeatingReminder {
             result["repeating_reminder"] = .string(repeatingReminder)
             result["next_reminder"] = .string(
                 "If the user did it or wants it to stop, call address_reminder now. "
-                    + "Thanks or okay does not mean they did it. For anything else, call the "
+                    + "Thanks, okay, bye or not yet does not mean they did it. For anything else, call the "
                     + "tools their message needs and answer as usual.")
         }
         if speakers.count <= 1 {

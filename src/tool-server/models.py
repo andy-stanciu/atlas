@@ -109,6 +109,7 @@ class SpeakerProfileRow(Base):
     name: Mapped[str | None] = mapped_column(String)
     name_asked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     conversations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    turns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at_utc: Mapped[str] = mapped_column(String, nullable=False)
     updated_at_utc: Mapped[str] = mapped_column(String, nullable=False)
 

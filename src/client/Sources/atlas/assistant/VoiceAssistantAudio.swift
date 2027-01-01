@@ -189,7 +189,6 @@ extension VoiceAssistant {
         }
 
         flushPlayback()
-        shouldEndConversationAfterSpeech = false
         conversationTimeoutWorkItem?.cancel()
         conversationTimeoutWorkItem = nil
         startRecordingSegment()

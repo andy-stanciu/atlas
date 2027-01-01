@@ -167,7 +167,7 @@ extension VoiceAssistant {
     func enterListening() {
         if let voice = pendingNameQuestion {
             pendingNameQuestion = nil
-            if conversationActive, !shouldEndConversationAfterSpeech {
+            if conversationActive {
                 askForName(voice: voice)
                 return
             }
@@ -175,8 +175,8 @@ extension VoiceAssistant {
         state = .listening
         speechFrames = 0
         silenceFrames = 0
-        if shouldEndConversationAfterSpeech {
-            shouldEndConversationAfterSpeech = false
+        if endWhenQuiet {
+            endWhenQuiet = false
             lifecycleQueue.async { [weak self] in
                 self?.endConversation()
             }
@@ -248,6 +248,7 @@ extension VoiceAssistant {
                 return nil
             }
 
+            cancelEnding()
             state = .speaking
             currentPlaybackPurpose = .scheduledSpeech
             speechFrames = 0

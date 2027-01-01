@@ -65,14 +65,18 @@ struct Config {
     static let speculativeEarlySilenceFrames = 15  // ~300ms at 20ms/frame
 
     // Conversation timing
+    /// End the conversation when `EndCheck` is at least this sure. Lower means
+    /// Atlas closes more eagerly.
+    static let endCheckThreshold = 0.5
+    static let endCheckTimeoutSeconds: TimeInterval = 3.0
+    /// Fallback when the check didn't end it.
     static let conversationTimeoutSeconds: TimeInterval = 5.0
     static let interruptGracePeriodSeconds: CFTimeInterval = 1.0
     static let conversationRetrySeconds: TimeInterval = 0.25
 
     // Wake word. The satellite detects "hey atlas" on-device; these names are
     // matched in transcripts (normalized, lowercase) to recognize a wake
-    // greeting and an addressed closing phrase ("thanks atlas"). "alice" is a
-    // common STT mishearing of "atlas".
+    // greeting. "alice" is a common STT mishearing of "atlas".
     static let wakeGreeting = "Hey Atlas"
     static let wakeWords: Set<String> = ["atlas", "alice"]
 

@@ -81,8 +81,6 @@ extension VoiceAssistant {
         // turn is later voided (a re-attempt carries the call forward).
         if result.successfulToolNames.contains("address_reminder") {
             await notificationCoordinator?.markReminderAcknowledged()
-        } else if activeReminder != nil {
-            await notificationCoordinator?.markReminderStillActive()
         }
 
         if let remaining = accumulator.finish() {

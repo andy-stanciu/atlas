@@ -1,7 +1,10 @@
 import logging
 import threading
 from datetime import timedelta
-from config import SPEAKER_ANONYMOUS_GC_INTERVAL_SECONDS
+from config import (
+    SPEAKER_ANONYMOUS_GC_INTERVAL_SECONDS,
+    SPEAKER_ANONYMOUS_KEEP_SECONDS,
+)
 from models import ActionType, SpeechKind
 from time_utils import now_utc
 
@@ -51,7 +54,7 @@ class Scheduler:
 
         self.last_gc_run = now
 
-        cutoff = now - timedelta(seconds=SPEAKER_ANONYMOUS_GC_INTERVAL_SECONDS)
+        cutoff = now - timedelta(seconds=SPEAKER_ANONYMOUS_KEEP_SECONDS)
         deleted = self.repository.delete_stale_anonymous_profiles(cutoff)
 
         if deleted > 0:

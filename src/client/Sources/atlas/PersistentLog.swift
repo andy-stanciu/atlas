@@ -138,6 +138,17 @@ enum PersistentLog {
             to: path(handle, "response.txt"), atomically: true, encoding: .utf8)
     }
 
+    static func saveEndCheck(_ handle: TurnHandle, _ check: EndCheck, probability: Double) {
+        struct Entry: Encodable {
+            let check: EndCheck
+            let canEnd: Double
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? encoder.encode(Entry(check: check, canEnd: probability))
+            .write(to: path(handle, "end-check.json"))
+    }
+
     static func saveResponse(
         _ handle: TurnHandle,
         toolCalls: [ToolCall],

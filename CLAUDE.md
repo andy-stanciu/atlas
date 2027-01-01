@@ -26,7 +26,7 @@ Running the full system (`./start-atlas.sh`) takes over the satellite and speaks
 
 - **Satellite wire protocol:** `src/satellite/components/atlas_link/atlas_link.h` (`FrameType`, `ControlCmd`, `EventCode`, `LEDState`) ↔ `src/client/Sources/atlas/networking/SatelliteLink.swift` ↔ the protocol tables in `src/satellite/README.md`. `sat_harness.py` speaks the same protocol.
 - **Tools:** `src/tool-server/tools.json` (schema) ↔ `ToolRegistry.run` in `registry.py` (handler) ↔ `RegressionToolServer.swift` (canned result for the regression suite). The suite reads `tools.json` directly; don't copy tool definitions into Swift.
-- **Wake words:** `Config.wakeWords` is the single list used for wake-greeting detection and closing phrases. `TranscriptCorrection` separately maps STT mishearings to "Atlas".
+- **Wake words:** `Config.wakeWords` is the single list used for wake-greeting detection. `TranscriptCorrection` separately maps STT mishearings to "Atlas".
 - **LLM model name:** `Config.llmModel` ↔ `--served-model-name` in `llm-server/vllm.service`.
 - **Time zone:** `TIMEZONE` in `config.py` ↔ `Config.timeZone` in the client.
 - **TTS voice:** `VOICE` in `tts-server/tts_server.py` ↔ `src/client/render_tool_cues.py` (and regenerate the cues).
@@ -37,6 +37,7 @@ Running the full system (`./start-atlas.sh`) takes over the satellite and speaks
 - **Prefix-stable prompts.** vLLM prefix caching is a big part of latency. Never put per-turn data (names, timestamps, reminder text) in the system prompt or earlier history. Per-turn instructions go in the trailing user message built in `ConversationEngine.respond`; who is speaking goes in the synthetic `identify_speaker` result next to it. Prompt text lives in `SystemPrompts.swift`. `Config.llmPrefixStabilityCheck` logs any request whose shared prefix shrank.
 - **Tool results** are JSON with `ok: true|false`. On failure, return `{"ok": false, "error": "<message the LLM can act on>"}` instead of raising; the system prompt tells the model to repair and retry from the error.
 - **The current date and time** is added to the end of the latest user message (`CurrentDateTime`) and isn't kept in history. There's no tool for it, and tool results shouldn't include it.
+- **Ending a conversation** is decided by `EndCheck`, a small separate LLM request sent after each reply. Don't fold it into the conversation: that's slower and puts it in history. Tune it with `Config.endCheckThreshold` and `SystemPrompts.endCheck`, and cover changes in `RegressionCases+Ending.swift`.
 - **User-facing times** are Pacific. Tools return a `speakable_time`; the model is told never to mention time zones.
 - **Concurrency in the client:** `VoiceAssistant` state is guarded by its `NSRecursiveLock`. Satellite I/O is confined to `SatelliteLink`'s serial queue; `NotificationCoordinator` and `STTClient` are actors. Turn work runs in an attempt (`TurnContext`, monotonically increasing ID) that can be superseded or put on hold. After an `await`, check `isCurrentTurn` before any side effect, or use `whenReleased`, which also waits out a hold; see the client README's turn-taking section.
 - **Firmware:** audio runs in FreeRTOS tasks with PSRAM rings and spinlocks. Avoid per-frame heap allocation (internal SRAM is shared with I2S DMA and lwIP). Keep sends bounded so a dead peer costs a reconnect, not a hang.

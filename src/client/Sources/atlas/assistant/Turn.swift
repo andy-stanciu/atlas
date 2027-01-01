@@ -264,8 +264,7 @@ struct SegmentResult: Sendable {
 final class PendingUserTurn {
     let woke: Bool
     let interruptionNote: String?
-    /// This turn opened the conversation (first-turn text rewrite applies;
-    /// closing phrases don't).
+    /// This turn opened the conversation (first-turn text rewrite applies).
     var startedConversation = false
 
     private(set) var segments: [SegmentResult?] = []
@@ -277,13 +276,6 @@ final class PendingUserTurn {
     var lastVoided: TurnContext?
     /// One per segment that was long enough to use.
     var speakerStreams: [SpeakerStream] = []
-    /// Side effects already applied for this turn, so a re-attempt doesn't
-    /// repeat them.
-    var preparation = Preparation()
-
-    struct Preparation {
-        var acknowledgedReminder = false
-    }
 
     init(woke: Bool, interruptionNote: String?) {
         self.woke = woke
